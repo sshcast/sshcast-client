@@ -295,6 +295,54 @@ impl WasmWorkstationEngine {
         }
     }
 
+    fn parse_user_root_key_token(raw: &str) -> Result<SigningKey, String> {
+        let trimmed = raw
+            .split_whitespace()
+            .find(|w| w.starts_with("scu1_"))
+            .unwrap_or_else(|| raw.trim());
+        let Some(b64) = trimmed.strip_prefix("scu1_") else {
+            return Err("User root key token must start with 'scu1_'".to_string());
+        };
+        let mut seed_vec = URL_SAFE_NO_PAD
+            .decode(b64.trim().trim_end_matches('='))
+            .map_err(|e| format!("Invalid base64 in scu1_ token: {e}"))?;
+        let seed_res: Result<[u8; 32], _> = seed_vec.clone().try_into();
+        zeroize::Zeroize::zeroize(&mut seed_vec);
+        let seed = Zeroizing::new(
+            seed_res.map_err(|_| "scu1_ token must decode to 32 bytes".to_string())?,
+        );
+        Ok(SigningKey::from_bytes(&seed))
+    }
+
+    fn parse_and_verify_client_bundle(
+        bundle_str: &str,
+        now_unix_sec: u64,
+    ) -> Result<(EnrollmentBundle, bool, Option<SigningKey>), String> {
+        let bundle = EnrollmentBundle::decode(bundle_str)
+            .map_err(|e| format!("Invalid enrollment bundle: {e}"))?;
+        let mut user_cert_expired = false;
+        if let Err(e) = verify_node_grant(&bundle.grant, now_unix_sec) {
+            if e == CryptoError::UserCertExpired {
+                let mut grant_no_cert = bundle.grant.clone();
+                grant_no_cert.user_cert = None;
+                verify_node_grant(&grant_no_cert, now_unix_sec)
+                    .map_err(|e2| format!("Node grant verification failed: {e2}"))?;
+                user_cert_expired = true;
+            } else {
+                return Err(format!("Node grant verification failed: {e}"));
+            }
+        }
+        if bundle.grant.role != NodeRole::Client as i32 {
+            return Err(
+                "Enrollment bundle has RELAY role; browser workstation requires a CLIENT bundle"
+                    .to_string(),
+            );
+        }
+        let rk_opt =
+            Self::extract_optional_root_key_suffix(bundle_str, &bundle.grant.user_pubkey)?;
+        Ok((bundle, user_cert_expired, rk_opt))
+    }
+
     pub fn call_value(&mut self, req: Value) -> Value {
         let op = req.get("op").and_then(Value::as_str).unwrap_or("");
         match op {
@@ -308,56 +356,23 @@ impl WasmWorkstationEngine {
                     .get("now_unix_sec")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let bundle = match EnrollmentBundle::decode(bundle_str) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return json!({
-                            "ok": false,
-                            "error": format!("Invalid enrollment bundle: {e}")
-                        })
-                    }
-                };
-                let mut user_cert_expired = false;
-                if let Err(e) = verify_node_grant(&bundle.grant, now_unix_sec) {
-                    if e == CryptoError::UserCertExpired {
-                        let mut grant_no_cert = bundle.grant.clone();
-                        grant_no_cert.user_cert = None;
-                        if let Err(e2) = verify_node_grant(&grant_no_cert, now_unix_sec) {
+                let (bundle, user_cert_expired, rk_opt) =
+                    match Self::parse_and_verify_client_bundle(bundle_str, now_unix_sec) {
+                        Ok(v) => v,
+                        Err(e) => {
                             return json!({
                                 "ok": false,
-                                "error": format!("Node grant verification failed: {e2}")
-                            });
+                                "error": e,
+                            })
                         }
-                        user_cert_expired = true;
-                    } else {
-                        return json!({
-                            "ok": false,
-                            "error": format!("Node grant verification failed: {e}")
-                        });
-                    }
-                }
-                if bundle.grant.role != NodeRole::Client as i32 {
-                    return json!({
-                        "ok": false,
-                        "error": "Enrollment bundle has RELAY role; browser workstation requires a CLIENT bundle"
-                    });
-                }
-                let rk_opt = match Self::extract_optional_root_key_suffix(
-                    bundle_str,
-                    &bundle.grant.user_pubkey,
-                ) {
-                    Ok(rk) => rk,
-                    Err(e) => {
-                        return json!({
-                            "ok": false,
-                            "error": e
-                        })
-                    }
-                };
+                    };
                 let same_existing_rk = self
                     .user_signing_key
                     .as_ref()
-                    .map(|sk| sk.verifying_key().to_bytes().as_slice() == bundle.grant.user_pubkey.as_slice())
+                    .map(|sk| {
+                        sk.verifying_key().to_bytes().as_slice()
+                            == bundle.grant.user_pubkey.as_slice()
+                    })
                     .unwrap_or(false);
                 let has_user_root_key = rk_opt.is_some() || same_existing_rk;
                 let resp = Self::build_bundle_summary_json(
@@ -422,35 +437,15 @@ impl WasmWorkstationEngine {
             }
             "import_user_root_key" => {
                 let raw = req.get("token").and_then(Value::as_str).unwrap_or("");
-                let trimmed = raw
-                    .split_whitespace()
-                    .find(|w| w.starts_with("scu1_"))
-                    .unwrap_or_else(|| raw.trim());
-                let Some(b64) = trimmed.strip_prefix("scu1_") else {
-                    return json!({
-                        "ok": false,
-                        "error": "User root key token must start with 'scu1_'"
-                    });
-                };
-                let mut seed_vec = match URL_SAFE_NO_PAD.decode(b64.trim().trim_end_matches('=')) {
-                    Ok(v) => v,
+                let sk = match Self::parse_user_root_key_token(raw) {
+                    Ok(s) => s,
                     Err(e) => {
                         return json!({
                             "ok": false,
-                            "error": format!("Invalid base64 in scu1_ token: {e}")
+                            "error": e,
                         })
                     }
                 };
-                let seed_res: Result<[u8; 32], _> = seed_vec.clone().try_into();
-                zeroize::Zeroize::zeroize(&mut seed_vec);
-                let Ok(seed_arr) = seed_res else {
-                    return json!({
-                        "ok": false,
-                        "error": "scu1_ token must decode to 32 bytes"
-                    });
-                };
-                let seed = Zeroizing::new(seed_arr);
-                let sk = SigningKey::from_bytes(&seed);
                 let pk = sk.verifying_key().to_bytes();
                 let user_id = derive_user_id(&pk);
                 if let Some(b) = &self.bundle {
@@ -489,12 +484,166 @@ impl WasmWorkstationEngine {
                     "user_pubkey_token": Self::user_pubkey_token_bytes(&pk),
                 })
             }
+            "export_workstation_state" => {
+                let bundle_str = self
+                    .bundle
+                    .as_ref()
+                    .and_then(|b| b.encode().ok());
+                let user_root_key_token = self.user_signing_key.as_ref().map(|sk| {
+                    let seed = Zeroizing::new(sk.to_bytes());
+                    format!("scu1_{}", URL_SAFE_NO_PAD.encode(&*seed))
+                });
+                let ssh_keys_pem: Vec<String> =
+                    self.keys.iter().map(|k| k.to_openssh_pem()).collect();
+                json!({
+                    "ok": true,
+                    "state": {
+                        "schema_version": 1,
+                        "bundle_str": bundle_str,
+                        "user_root_key_token": user_root_key_token,
+                        "ssh_keys_pem": ssh_keys_pem,
+                    }
+                })
+            }
+            "import_workstation_state" => {
+                let Some(state_obj) = req.get("state").and_then(Value::as_object) else {
+                    return json!({
+                        "ok": false,
+                        "error": "Missing required 'state' object"
+                    });
+                };
+                if let Some(ver) = state_obj.get("schema_version") {
+                    if ver.as_u64() != Some(1) {
+                        return json!({
+                            "ok": false,
+                            "error": format!("Unsupported workstation state schema_version: {ver}")
+                        });
+                    }
+                }
+                let now_unix_sec = req
+                    .get("now_unix_sec")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+
+                let bundle_raw = state_obj
+                    .get("bundle_str")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (parsed_bundle, user_cert_expired, rk_from_bundle) =
+                    if let Some(bundle_str) = bundle_raw {
+                        match Self::parse_and_verify_client_bundle(bundle_str, now_unix_sec) {
+                            Ok((b, exp, rk)) => (Some(b), exp, rk),
+                            Err(e) => {
+                                return json!({
+                                    "ok": false,
+                                    "error": e,
+                                })
+                            }
+                        }
+                    } else {
+                        (None, false, None)
+                    };
+
+                let rk_raw = state_obj
+                    .get("user_root_key_token")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let rk_from_token = if let Some(tok) = rk_raw {
+                    match Self::parse_user_root_key_token(tok) {
+                        Ok(sk) => Some(sk),
+                        Err(e) => {
+                            return json!({
+                                "ok": false,
+                                "error": e,
+                            })
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let final_rk = rk_from_token.or(rk_from_bundle);
+                if let (Some(bundle), Some(rk)) = (&parsed_bundle, &final_rk) {
+                    let pk = rk.verifying_key().to_bytes();
+                    if bundle.grant.user_pubkey.as_slice() != pk.as_slice() {
+                        return json!({
+                            "ok": false,
+                            "error": format!(
+                                "Saved user root key ({}) does not match saved bundle user ({})",
+                                derive_user_id(&pk),
+                                bundle.grant.user_id
+                            )
+                        });
+                    }
+                }
+
+                let mut imported_keys: Vec<LoadedSshKey> = Vec::new();
+                let mut key_errors: Vec<String> = Vec::new();
+                if let Some(arr) = state_obj.get("ssh_keys_pem").and_then(Value::as_array) {
+                    for (idx, item) in arr.iter().enumerate() {
+                        let Some(pem) = item.as_str() else {
+                            key_errors.push(format!("key[{idx}]: expected PEM string"));
+                            continue;
+                        };
+                        match LoadedSshKey::parse_openssh_pem(pem, None) {
+                            Ok(key) => {
+                                if let Some(existing) = imported_keys
+                                    .iter_mut()
+                                    .find(|k| k.key_blob() == key.key_blob())
+                                {
+                                    *existing = key;
+                                } else {
+                                    imported_keys.push(key);
+                                }
+                            }
+                            Err(e) => {
+                                key_errors.push(format!("key[{idx}]: {e}"));
+                            }
+                        }
+                    }
+                }
+
+                self.bundle = parsed_bundle;
+                self.user_signing_key = final_rk;
+                self.keys = imported_keys;
+                self.pending_enrollment = None;
+                self.pending_requests.clear();
+
+                let has_bundle = self.bundle.is_some();
+                let has_user_root_key = self.user_signing_key.is_some();
+                let bundle_summary = self
+                    .bundle
+                    .as_ref()
+                    .map(|b| Self::build_bundle_summary_json(b, user_cert_expired, has_user_root_key));
+
+                json!({
+                    "ok": true,
+                    "bundle": bundle_summary,
+                    "has_bundle": has_bundle,
+                    "has_user_root_key": has_user_root_key,
+                    "keys": self.key_summaries(),
+                    "key_errors": key_errors,
+                })
+            }
             "clear_identity" => {
+                let clear_keys = req
+                    .get("clear_keys")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 self.bundle = None;
                 self.user_signing_key = None;
                 self.pending_enrollment = None;
                 self.pending_requests.clear();
-                json!({ "ok": true })
+                if clear_keys {
+                    self.keys.clear();
+                }
+                zeroize::Zeroize::zeroize(&mut self.last_result_bytes);
+                json!({
+                    "ok": true,
+                    "keys_cleared": clear_keys,
+                })
             }
             "build_renew_node_auth" | "build_operator_node_auth" => {
                 let now_unix_ms = req
@@ -1859,7 +2008,7 @@ pub fn wasm_call_json(request_json: &str) -> String {
 
 #[no_mangle]
 pub extern "C" fn sshcast_wasm_alloc(size: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(size);
+    let mut buf = vec![0u8; size];
     let ptr = buf.as_mut_ptr();
     std::mem::forget(buf);
     ptr
@@ -1870,7 +2019,8 @@ pub extern "C" fn sshcast_wasm_alloc(size: usize) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn sshcast_wasm_free(ptr: *mut u8, size: usize) {
     if !ptr.is_null() && size > 0 {
-        let _ = Vec::from_raw_parts(ptr, 0, size);
+        let mut buf = Vec::from_raw_parts(ptr, size, size);
+        zeroize::Zeroize::zeroize(&mut buf);
     }
 }
 
@@ -1892,6 +2042,7 @@ pub unsafe extern "C" fn sshcast_wasm_call(req_ptr: *const u8, req_len: usize) -
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let resp_str = guard.call_json(req_str);
+    zeroize::Zeroize::zeroize(&mut guard.last_result_bytes);
     guard.last_result_bytes = resp_str.into_bytes();
     guard.last_result_bytes.len()
 }
@@ -2448,5 +2599,355 @@ mod tests {
         let auth_line = gen_key["added_key"]["authorized_key_line"].as_str().unwrap();
         assert!(auth_line.starts_with("ssh-ed25519 "));
         assert!(auth_line.ends_with(" trip-laptop"));
+    }
+
+    #[test]
+    fn test_wasm_export_and_import_workstation_state_roundtrip() {
+        use sshcast_proto::crypto::sign_user_cert;
+        use sshcast_proto::v1::UserCert;
+
+        let op_sk = SigningKey::from_bytes(&[0x41; 32]);
+        let user_sk = SigningKey::from_bytes(&[0x42; 32]);
+        let client_sk = SigningKey::from_bytes(&[0x43; 32]);
+        let relay_sk = SigningKey::from_bytes(&[0x44; 32]);
+        let user_pk = user_sk.verifying_key().to_bytes().to_vec();
+        let now_sec = 1_750_000_000u64;
+
+        let mut cert = UserCert {
+            user_id: derive_user_id(&user_pk),
+            user_pubkey: user_pk.clone(),
+            operator_pubkey: Vec::new(),
+            issued_at_unix_sec: now_sec - 60,
+            expires_at_unix_sec: now_sec + 7 * 86_400,
+            operator_signature: Vec::new(),
+        };
+        sign_user_cert(&mut cert, &op_sk);
+
+        let mut client_grant = NodeGrant {
+            user_id: derive_user_id(&user_pk),
+            user_pubkey: user_pk.clone(),
+            node_id: "persistent-browser".to_string(),
+            role: NodeRole::Client as i32,
+            node_pubkey: client_sk.verifying_key().to_bytes().to_vec(),
+            issued_at_unix_sec: now_sec - 60,
+            expires_at_unix_sec: 0,
+            user_signature: Vec::new(),
+            user_cert: Some(cert),
+        };
+        sign_node_grant(&mut client_grant, &user_sk);
+
+        let bundle = EnrollmentBundle::new(
+            vec!["https://c1.sshcast.net".to_string()],
+            client_sk,
+            client_grant,
+        );
+        let bundle_with_rk = format!(
+            "{}.rk_{}",
+            bundle.encode().unwrap(),
+            URL_SAFE_NO_PAD.encode(user_sk.to_bytes())
+        );
+
+        let mut engine_a = WasmWorkstationEngine::new();
+        let set_res = engine_a.call_value(json!({
+            "op": "set_bundle",
+            "bundle_str": bundle_with_rk,
+            "now_unix_sec": now_sec,
+        }));
+        assert_eq!(set_res["ok"], Value::Bool(true));
+
+        let ed_res = engine_a.call_value(json!({
+            "op": "generate_ssh_key",
+            "seed_b64": STANDARD.encode([0x55u8; 32]),
+            "comment": "ed-browser@work",
+        }));
+        assert_eq!(ed_res["ok"], Value::Bool(true));
+
+        // Generate a real 2048-bit RSA key via ssh-keygen to verify RSA PEM roundtrip
+        let tmp_dir = std::env::temp_dir().join(format!("sshcast_wasm_rsa_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let rsa_path = tmp_dir.join("id_rsa_test");
+        let status = std::process::Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "rsa",
+                "-b",
+                "2048",
+                "-N",
+                "",
+                "-C",
+                "rsa-browser@work",
+                "-f",
+                rsa_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let rsa_pem = std::fs::read_to_string(&rsa_path).unwrap();
+        let rsa_loaded = LoadedSshKey::parse_openssh_pem(&rsa_pem, None).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let rsa_res = engine_a.call_value(json!({
+            "op": "add_ssh_key",
+            "pem": rsa_pem,
+        }));
+        assert_eq!(rsa_res["ok"], Value::Bool(true));
+
+        let orig_keys = engine_a.call_value(json!({ "op": "list_ssh_keys" }))["keys"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(orig_keys.len(), 2);
+
+        let exported = engine_a.call_value(json!({ "op": "export_workstation_state" }));
+        assert_eq!(exported["ok"], Value::Bool(true));
+        let state = &exported["state"];
+        assert_eq!(state["schema_version"], Value::from(1));
+        assert!(state["bundle_str"].as_str().unwrap().starts_with("sc1_"));
+        assert!(state["user_root_key_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("scu1_"));
+        assert_eq!(state["ssh_keys_pem"].as_array().unwrap().len(), 2);
+
+        // Import into a clean engine (simulating browser reload)
+        let mut engine_b = WasmWorkstationEngine::new();
+        let imported = engine_b.call_value(json!({
+            "op": "import_workstation_state",
+            "state": state,
+            "now_unix_sec": now_sec,
+        }));
+        assert_eq!(imported["ok"], Value::Bool(true));
+        assert_eq!(imported["has_bundle"], Value::Bool(true));
+        assert_eq!(imported["has_user_root_key"], Value::Bool(true));
+        assert_eq!(imported["key_errors"].as_array().unwrap().len(), 0);
+        assert_eq!(imported["bundle"]["node_id"], "persistent-browser");
+        assert_eq!(imported["bundle"]["user_id"], derive_user_id(&user_pk));
+        assert_eq!(imported["bundle"]["bundle_str"], set_res["bundle_str"]);
+
+        let restored_keys = engine_b.call_value(json!({ "op": "list_ssh_keys" }))["keys"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(restored_keys, orig_keys);
+        assert_eq!(restored_keys[0]["key_type"], "ssh-ed25519");
+        assert_eq!(restored_keys[0]["comment"], "ed-browser@work");
+        assert_eq!(restored_keys[1]["key_type"], "ssh-rsa");
+        assert_eq!(restored_keys[1]["comment"], "rsa-browser@work");
+
+        // Restored root key can mint a new RELAY bundle
+        let minted = engine_b.call_value(json!({
+            "op": "mint_enrollment_bundle",
+            "node_id": "relay-after-reload",
+            "role": "RELAY",
+            "expires_days": 0,
+            "include_root_key": false,
+            "now_unix_sec": now_sec,
+            "node_seed_b64": STANDARD.encode([0x77u8; 32]),
+        }));
+        assert_eq!(minted["ok"], Value::Bool(true));
+
+        // Restored RSA key can verify & sign an incoming SignRequest (SHA-256 flags = 2)
+        let mut relay_grant = NodeGrant {
+            user_id: derive_user_id(&user_pk),
+            user_pubkey: user_pk.clone(),
+            node_id: "bastion.after.reload".to_string(),
+            role: NodeRole::Relay as i32,
+            node_pubkey: relay_sk.verifying_key().to_bytes().to_vec(),
+            issued_at_unix_sec: now_sec - 60,
+            expires_at_unix_sec: 0,
+            user_signature: Vec::new(),
+            user_cert: None,
+        };
+        sign_node_grant(&mut relay_grant, &user_sk);
+
+        let challenge = b"rsa-after-reload-challenge";
+        let mut sign_req = SignRequest {
+            request_id: "req-rsa-reload-1".to_string(),
+            timestamp_unix_ms: now_sec * 1000,
+            key_blob: rsa_loaded.key_blob().to_vec(),
+            data: challenge.to_vec(),
+            flags: 2,
+            process_context: Some(ProcessContext {
+                hostname: "bastion.after.reload".to_string(),
+                uid: 1000,
+                pid: 4242,
+                comm: "ssh".to_string(),
+                cmdline: "ssh prod.internal".to_string(),
+                cwd: "/home/user".to_string(),
+                ancestors: Vec::new(),
+            }),
+            ssh_auth_context: None,
+            relay_grant: Some(relay_grant),
+            relay_signature: Vec::new(),
+            auth: None,
+        };
+        sign_sign_request(&mut sign_req, &relay_sk).unwrap();
+        let srv_frame = ServerStreamMessage {
+            payload: Some(server_stream_message::Payload::SignRequest(sign_req)),
+        };
+        let dec = engine_b.call_value(json!({
+            "op": "decode_server_frame",
+            "frame_b64": STANDARD.encode(srv_frame.encode_to_vec()),
+            "now_unix_sec": now_sec,
+        }));
+        assert_eq!(dec["ok"], Value::Bool(true));
+        assert_eq!(dec["request"]["has_matching_key"], Value::Bool(true));
+
+        let signed = engine_b.call_value(json!({
+            "op": "decide_sign_request",
+            "request_id": "req-rsa-reload-1",
+            "approved": true,
+        }));
+        assert_eq!(signed["ok"], Value::Bool(true));
+        let resp_bytes = STANDARD.decode(signed["frame_b64"].as_str().unwrap()).unwrap();
+        let resp_msg = ClientStreamMessage::decode(resp_bytes.as_slice()).unwrap();
+        let Some(client_stream_message::Payload::SignResponse(sr)) = resp_msg.payload else {
+            panic!("expected SignResponse");
+        };
+        assert!(sr.approved);
+        rsa_loaded
+            .verify_ssh_signature_blob(challenge, &sr.signature_blob)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_wasm_import_workstation_state_edge_cases() {
+        use sshcast_proto::crypto::sign_user_cert;
+        use sshcast_proto::v1::UserCert;
+
+        let op_sk = SigningKey::from_bytes(&[0x31; 32]);
+        let user_sk = SigningKey::from_bytes(&[0x32; 32]);
+        let other_sk = SigningKey::from_bytes(&[0x33; 32]);
+        let client_sk = SigningKey::from_bytes(&[0x34; 32]);
+        let user_pk = user_sk.verifying_key().to_bytes().to_vec();
+
+        let mut expired_cert = UserCert {
+            user_id: derive_user_id(&user_pk),
+            user_pubkey: user_pk.clone(),
+            operator_pubkey: Vec::new(),
+            issued_at_unix_sec: 1_700_000_000,
+            expires_at_unix_sec: 1_700_100_000,
+            operator_signature: Vec::new(),
+        };
+        sign_user_cert(&mut expired_cert, &op_sk);
+
+        let mut grant = NodeGrant {
+            user_id: derive_user_id(&user_pk),
+            user_pubkey: user_pk.clone(),
+            node_id: "edge-node".to_string(),
+            role: NodeRole::Client as i32,
+            node_pubkey: client_sk.verifying_key().to_bytes().to_vec(),
+            issued_at_unix_sec: 1_700_000_000,
+            expires_at_unix_sec: 0,
+            user_signature: Vec::new(),
+            user_cert: Some(expired_cert),
+        };
+        sign_node_grant(&mut grant, &user_sk);
+        let bundle_str = EnrollmentBundle::new(
+            vec!["https://c1.sshcast.net".to_string()],
+            client_sk,
+            grant,
+        )
+        .encode()
+        .unwrap();
+
+        let mut engine = WasmWorkstationEngine::new();
+        // 1. Expired UserCert restores with user_cert_expired = true
+        let res_expired = engine.call_value(json!({
+            "op": "import_workstation_state",
+            "state": {
+                "schema_version": 1,
+                "bundle_str": bundle_str,
+                "user_root_key_token": null,
+                "ssh_keys_pem": [],
+            },
+            "now_unix_sec": 1_750_000_000u64,
+        }));
+        assert_eq!(res_expired["ok"], Value::Bool(true));
+        assert_eq!(res_expired["has_bundle"], Value::Bool(true));
+        assert_eq!(res_expired["has_user_root_key"], Value::Bool(false));
+        assert_eq!(res_expired["bundle"]["user_cert_expired"], Value::Bool(true));
+
+        // 2. Mismatched user_root_key_token vs bundle_str fails without wiping prior state
+        let other_rk_tok = format!("scu1_{}", URL_SAFE_NO_PAD.encode(other_sk.to_bytes()));
+        let res_mismatch = engine.call_value(json!({
+            "op": "import_workstation_state",
+            "state": {
+                "schema_version": 1,
+                "bundle_str": bundle_str,
+                "user_root_key_token": other_rk_tok,
+                "ssh_keys_pem": [],
+            },
+            "now_unix_sec": 1_750_000_000u64,
+        }));
+        assert_eq!(res_mismatch["ok"], Value::Bool(false));
+        let status_after_err = engine.call_value(json!({ "op": "get_identity_status" }));
+        assert_eq!(status_after_err["has_bundle"], Value::Bool(true));
+        assert_eq!(status_after_err["node_id"], "edge-node");
+
+        // 3. Root-key-only snapshot + keys-only snapshot + corrupt PEM handling
+        let valid_rk_tok = format!("scu1_{}", URL_SAFE_NO_PAD.encode(user_sk.to_bytes()));
+        let res_rk_only = engine.call_value(json!({
+            "op": "import_workstation_state",
+            "state": {
+                "schema_version": 1,
+                "bundle_str": null,
+                "user_root_key_token": valid_rk_tok,
+                "ssh_keys_pem": [],
+            },
+            "now_unix_sec": 1_750_000_000u64,
+        }));
+        assert_eq!(res_rk_only["ok"], Value::Bool(true));
+        assert_eq!(res_rk_only["has_bundle"], Value::Bool(false));
+        assert_eq!(res_rk_only["has_user_root_key"], Value::Bool(true));
+
+        let valid_pem = LoadedSshKey::from_ed25519_signing_key(
+            SigningKey::from_bytes(&[0x99; 32]),
+            "only-key",
+        )
+        .to_openssh_pem();
+        let res_keys_partial = engine.call_value(json!({
+            "op": "import_workstation_state",
+            "state": {
+                "schema_version": 1,
+                "bundle_str": null,
+                "user_root_key_token": null,
+                "ssh_keys_pem": [valid_pem, "not-a-valid-pem"],
+            },
+            "now_unix_sec": 1_750_000_000u64,
+        }));
+        assert_eq!(res_keys_partial["ok"], Value::Bool(true));
+        assert_eq!(res_keys_partial["has_bundle"], Value::Bool(false));
+        assert_eq!(res_keys_partial["has_user_root_key"], Value::Bool(false));
+        assert_eq!(res_keys_partial["keys"].as_array().unwrap().len(), 1);
+        assert_eq!(res_keys_partial["key_errors"].as_array().unwrap().len(), 1);
+
+        // 4. clear_identity preserves keys by default, clears when clear_keys=true
+        let cleared_default = engine.call_value(json!({ "op": "clear_identity" }));
+        assert_eq!(cleared_default["ok"], Value::Bool(true));
+        assert_eq!(cleared_default["keys_cleared"], Value::Bool(false));
+        assert_eq!(
+            engine.call_value(json!({ "op": "list_ssh_keys" }))["keys"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let cleared_all = engine.call_value(json!({
+            "op": "clear_identity",
+            "clear_keys": true,
+        }));
+        assert_eq!(cleared_all["ok"], Value::Bool(true));
+        assert_eq!(cleared_all["keys_cleared"], Value::Bool(true));
+        assert_eq!(
+            engine.call_value(json!({ "op": "list_ssh_keys" }))["keys"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
     }
 }
