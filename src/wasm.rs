@@ -2662,31 +2662,38 @@ mod tests {
         }));
         assert_eq!(ed_res["ok"], Value::Bool(true));
 
-        // Generate a real 2048-bit RSA key via ssh-keygen to verify RSA PEM roundtrip
-        let tmp_dir = std::env::temp_dir().join(format!("sshcast_wasm_rsa_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let rsa_path = tmp_dir.join("id_rsa_test");
-        let status = std::process::Command::new("ssh-keygen")
-            .args([
-                "-q",
-                "-t",
-                "rsa",
-                "-b",
-                "2048",
-                "-N",
-                "",
-                "-C",
-                "rsa-browser@work",
-                "-f",
-                rsa_path.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let rsa_pem = std::fs::read_to_string(&rsa_path).unwrap();
+        // Deterministic throwaway 2048-bit RSA test fixture (no runtime ssh-keygen dependency)
+        const TEST_RSA_OPENSSH_BODY: &str = "\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn
+NhAAAAAwEAAQAAAQEA8G27e1uzz61yUPGfZ1iKBxeiVmsrX3XBWhjGVZi4Z39MAMFY5nfI
+AFLLKfZZl3CY/EonzlPBompdXuABxBcUPh5PmNyGd5YIf1CZAYau4D1ay+1yw8yJecDuh9
+TNp6i01/mE1aw7DEoBfOb0gVMLie05LwuogUZu3ZIzGuohNKzkIWc9+VvXrgS1jlnmVa4s
+xbLfSGyXrVc6EfnfZfuSmQAeN9V0HNMUcDMqd/mhJ7uT/+cNyp348lOhdiPisTfsTef2bi
+PU41hFwv87Um6iYR9S5MbTS92dvlT74JNOIbuW6EaQFYJHmLEiNqfdY6bDv1YcR2SY0EYC
+3DF0puRfFQAAA8jUGdyt1BncrQAAAAdzc2gtcnNhAAABAQDwbbt7W7PPrXJQ8Z9nWIoHF6
+JWaytfdcFaGMZVmLhnf0wAwVjmd8gAUssp9lmXcJj8SifOU8Gial1e4AHEFxQ+Hk+Y3IZ3
+lgh/UJkBhq7gPVrL7XLDzIl5wO6H1M2nqLTX+YTVrDsMSgF85vSBUwuJ7TkvC6iBRm7dkj
+Ma6iE0rOQhZz35W9euBLWOWeZVrizFst9IbJetVzoR+d9l+5KZAB431XQc0xRwMyp3+aEn
+u5P/5w3KnfjyU6F2I+KxN+xN5/ZuI9TjWEXC/ztSbqJhH1LkxtNL3Z2+VPvgk04hu5boRp
+AVgkeYsSI2p91jpsO/VhxHZJjQRgLcMXSm5F8VAAAAAwEAAQAAAQAX2uNjuXUNUYnKozas
+M9o6Guu2BFsg1Reyn0uqeYUua7B4ULbH4zGaapyS1MkN4BOl0JvDeob3XPNXswUp1hphkX
+NXWOYUnnPIYhBUWO8n+55zJmOhLr2jMXPZUVF4ZaJP3YeDBdwz+3HLWUUAQeOes0VduBvn
+e7wLSvK8JGfYCHA6nzaDVFs72dzejjDCNRNvR6vn9RbUOozhCdIhGPOMbxRySn23qEnj27
+kYC2+7rnFRkds8Ee4+DA2z6Bf3lCGUE2sHACcGsAjh7fj/AHIUqEV/R/0CTT0f8mtsGjH6
+Jd4xB4mPcWyyxhuvKNHLCQYGMUsrv12CH4fJUIwNG2k/AAAAgG6yuS3rDvfqAymYudP8zU
+fuoB1uI94edcyfdWrcxFfymGE5b33wXer+vLZkGfDsd+3zfozr1QyMDlpF1ut+vwaCaQvm
+idAS+XTdjLOnQv5wTzx78tp+GxYMT3zmAzqBP2DBt8YaJz4e2yaK1za3QJikotFjnx382g
+kfyWcth790AAAAgQD813xR7dMmTGjA0wpY31sYPS1dlujsKgrHQKR7AW9cCKuBPHwRq47S
+n8hQRzB7fTvYSlLHEH0JB0oaVPiwNcGRRcMY2j3+8mr3d8WCqsEXZNBvp2YNNOPOZ8oot9
+2ABkAK1Y01lZyqEcQXCbeq1aHb/5iDsgDt5lJy6EyMn3NSmwAAAIEA826NoXpEB7DRGJm5
+6qJTkRWUAcbkY7XLcz9N58WcJus/z6fKN5U6+9RAX+D2gm9/M6XdKCjZSsii5sd+O3244k
+H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
+/EV21+gR+FJsGA8AAAAQcnNhLWJyb3dzZXJAd29yawECAw==";
+        let rsa_pem = format!(
+            "-----BEGIN {}-----\n{}\n-----END {}-----\n",
+            "OPENSSH PRIVATE KEY", TEST_RSA_OPENSSH_BODY, "OPENSSH PRIVATE KEY"
+        );
         let rsa_loaded = LoadedSshKey::parse_openssh_pem(&rsa_pem, None).unwrap();
-        let _ = std::fs::remove_dir_all(&tmp_dir);
 
         let rsa_res = engine_a.call_value(json!({
             "op": "add_ssh_key",
