@@ -2,7 +2,7 @@
 %global rustflags_codegen_units 16
 
 Name:           sshcast-client
-Version:        0.1.5
+Version:        0.1.6
 Release:        1%{?dist}
 Summary:        Workstation GUI and Enrollment CLI for Sshcast Roaming SSH Agent
 License:        MIT OR Apache-2.0
@@ -58,6 +58,9 @@ install -D -m 0644 systemd/sshcast-client.service %{buildroot}%{_userunitdir}/ss
 %{_userunitdir}/sshcast-client.service
 
 %changelog
+* Sun Nov 29 2026 Paul Komkoff <i@stingr.net> - 0.1.6-1
+- Add WASM workstation state export/import, FFI buffer zeroization, and embedded RSA test fixture without runtime ssh-keygen dependency
+
 * Sun Nov 29 2026 Paul Komkoff <i@stingr.net> - 0.1.5-1
 - Add pure-Rust WASM-compatible crypto and full GitHub signup, device pairing, recovery vault, and bundle minting support in WASM engine
 
