@@ -1047,6 +1047,7 @@ async fn run_single_coordinator_stream(
         .keep_alive_timeout(Duration::from_secs(10));
 
     if server_url.trim().starts_with("https://") {
+        crate::operator::ensure_tls_crypto_provider();
         endpoint = endpoint
             .tls_config(ClientTlsConfig::new().with_enabled_roots())
             .with_context(|| format!("failed to configure TLS roots for {server_url}"))?;

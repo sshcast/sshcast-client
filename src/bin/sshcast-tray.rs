@@ -39,6 +39,7 @@ struct TrayArgs {
 }
 
 fn main() -> Result<()> {
+    sshcast_client::operator::ensure_tls_crypto_provider();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

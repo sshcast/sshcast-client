@@ -88,7 +88,7 @@ pub struct ClientConfigFile {
     /// STUN servers used for direct P2P hole-punching to Zellij-enabled relays
     #[serde(default = "default_stun_servers")]
     pub stun_servers: Vec<String>,
-    /// Optional paths to OpenSSH private key files (e.g. `["~/.ssh/id_ed25519"]`) to load into the built-in SSH agent
+    /// Optional paths to OpenSSH private key files (e.g. `["~/.ssh/id_ecdsa", "~/.ssh/id_ed25519"]`) to load into the built-in SSH agent
     #[serde(default)]
     pub ssh_key_files: Vec<String>,
     /// Optional inline OpenSSH private keys (`-----BEGIN OPENSSH PRIVATE KEY-----...`) to load into the built-in SSH agent

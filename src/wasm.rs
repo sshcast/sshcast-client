@@ -1437,20 +1437,60 @@ impl WasmWorkstationEngine {
                 })
             }
             "generate_ssh_key" => {
-                let seed = match Self::decode_b64_fixed::<32>(&req, "seed_b64") {
-                    Ok(s) => Zeroizing::new(s),
-                    Err(e) => return json!({ "ok": false, "error": e }),
-                };
+                let key_type = req
+                    .get("key_type")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ecdsa-sha2-nistp384");
                 let comment = req
                     .get("comment")
                     .and_then(Value::as_str)
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                     .unwrap_or("ephemeral@browser-wasm");
-                let key = LoadedSshKey::from_ed25519_signing_key(
-                    SigningKey::from_bytes(&seed),
-                    comment,
-                );
+                let key = match key_type {
+                    "ecdsa-sha2-nistp384" => {
+                        let raw_seed = req.get("seed_b64").and_then(Value::as_str).unwrap_or("");
+                        let seed = match Self::decode_b64_bytes(raw_seed, "seed_b64") {
+                            Ok(s) => Zeroizing::new(s),
+                            Err(e) => return json!({ "ok": false, "error": e }),
+                        };
+                        match LoadedSshKey::from_ecdsa_p384_seed(&seed, comment) {
+                            Ok(k) => k,
+                            Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                    "ecdsa-sha2-nistp521" => {
+                        let raw_seed = req.get("seed_b64").and_then(Value::as_str).unwrap_or("");
+                        let seed = match Self::decode_b64_bytes(raw_seed, "seed_b64") {
+                            Ok(s) => Zeroizing::new(s),
+                            Err(e) => return json!({ "ok": false, "error": e }),
+                        };
+                        match LoadedSshKey::from_ecdsa_p521_seed(&seed, comment) {
+                            Ok(k) => k,
+                            Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                    "ssh-ed25519" => {
+                        let seed = match Self::decode_b64_fixed::<32>(&req, "seed_b64") {
+                            Ok(s) => Zeroizing::new(s),
+                            Err(e) => return json!({ "ok": false, "error": e }),
+                        };
+                        LoadedSshKey::from_ed25519_signing_key(
+                            SigningKey::from_bytes(&seed),
+                            comment,
+                        )
+                    }
+                    other => {
+                        return json!({
+                            "ok": false,
+                            "error": format!(
+                                "unsupported key_type '{other}' (supported: ecdsa-sha2-nistp384, ecdsa-sha2-nistp521, ssh-ed25519)"
+                            )
+                        });
+                    }
+                };
                 let added = Self::held_key_info(&key);
                 if let Some(existing) = self
                     .keys
@@ -2589,15 +2629,15 @@ mod tests {
         assert_eq!(good_unlock["has_user_root_key"], Value::Bool(true));
         assert!(good_unlock["renew_node_auth_proto_b64"].as_str().is_some());
 
-        // Ephemeral SSH keygen returns authorized_key_line and can sign challenges
+        // Ephemeral SSH keygen defaults to ecdsa-sha2-nistp384, returns authorized_key_line, and can sign challenges
         let gen_key = engine_b.call_value(json!({
             "op": "generate_ssh_key",
-            "seed_b64": STANDARD.encode([0xabu8; 32]),
+            "seed_b64": STANDARD.encode([0xabu8; 64]),
             "comment": "trip-laptop",
         }));
         assert_eq!(gen_key["ok"], Value::Bool(true));
         let auth_line = gen_key["added_key"]["authorized_key_line"].as_str().unwrap();
-        assert!(auth_line.starts_with("ssh-ed25519 "));
+        assert!(auth_line.starts_with("ecdsa-sha2-nistp384 "));
         assert!(auth_line.ends_with(" trip-laptop"));
     }
 
@@ -2655,12 +2695,13 @@ mod tests {
         }));
         assert_eq!(set_res["ok"], Value::Bool(true));
 
-        let ed_res = engine_a.call_value(json!({
+        let p384_res = engine_a.call_value(json!({
             "op": "generate_ssh_key",
-            "seed_b64": STANDARD.encode([0x55u8; 32]),
-            "comment": "ed-browser@work",
+            "seed_b64": STANDARD.encode([0x55u8; 64]),
+            "comment": "p384-browser@work",
         }));
-        assert_eq!(ed_res["ok"], Value::Bool(true));
+        assert_eq!(p384_res["ok"], Value::Bool(true));
+        let p384_loaded = LoadedSshKey::from_ecdsa_p384_seed(&[0x55u8; 64], "p384-browser@work").unwrap();
 
         // Deterministic throwaway 2048-bit RSA test fixture (no runtime ssh-keygen dependency)
         const TEST_RSA_OPENSSH_BODY: &str = "\
@@ -2738,8 +2779,8 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
             .unwrap()
             .clone();
         assert_eq!(restored_keys, orig_keys);
-        assert_eq!(restored_keys[0]["key_type"], "ssh-ed25519");
-        assert_eq!(restored_keys[0]["comment"], "ed-browser@work");
+        assert_eq!(restored_keys[0]["key_type"], "ecdsa-sha2-nistp384");
+        assert_eq!(restored_keys[0]["comment"], "p384-browser@work");
         assert_eq!(restored_keys[1]["key_type"], "ssh-rsa");
         assert_eq!(restored_keys[1]["comment"], "rsa-browser@work");
 
@@ -2816,6 +2857,69 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
         assert!(sr.approved);
         rsa_loaded
             .verify_ssh_signature_blob(challenge, &sr.signature_blob)
+            .unwrap();
+
+        // Restored default P-384 key can also verify & sign an incoming SignRequest
+        let mut relay_grant2 = NodeGrant {
+            user_id: derive_user_id(&user_pk),
+            user_pubkey: user_pk,
+            node_id: "bastion.after.reload".to_string(),
+            role: NodeRole::Relay as i32,
+            node_pubkey: relay_sk.verifying_key().to_bytes().to_vec(),
+            issued_at_unix_sec: now_sec - 60,
+            expires_at_unix_sec: 0,
+            user_signature: Vec::new(),
+            user_cert: None,
+        };
+        sign_node_grant(&mut relay_grant2, &user_sk);
+        let p384_challenge = b"p384-after-reload-challenge";
+        let mut p384_sign_req = SignRequest {
+            request_id: "req-p384-reload-1".to_string(),
+            timestamp_unix_ms: now_sec * 1000,
+            key_blob: p384_loaded.key_blob().to_vec(),
+            data: p384_challenge.to_vec(),
+            flags: 0,
+            process_context: Some(ProcessContext {
+                hostname: "bastion.after.reload".to_string(),
+                uid: 1000,
+                pid: 4243,
+                comm: "ssh".to_string(),
+                cmdline: "ssh prod.internal".to_string(),
+                cwd: "/home/user".to_string(),
+                ancestors: Vec::new(),
+            }),
+            ssh_auth_context: None,
+            relay_grant: Some(relay_grant2),
+            relay_signature: Vec::new(),
+            auth: None,
+        };
+        sign_sign_request(&mut p384_sign_req, &relay_sk).unwrap();
+        let p384_srv_frame = ServerStreamMessage {
+            payload: Some(server_stream_message::Payload::SignRequest(p384_sign_req)),
+        };
+        let dec_p384 = engine_b.call_value(json!({
+            "op": "decode_server_frame",
+            "frame_b64": STANDARD.encode(p384_srv_frame.encode_to_vec()),
+            "now_unix_sec": now_sec,
+        }));
+        assert_eq!(dec_p384["ok"], Value::Bool(true));
+        assert_eq!(dec_p384["request"]["has_matching_key"], Value::Bool(true));
+        let signed_p384 = engine_b.call_value(json!({
+            "op": "decide_sign_request",
+            "request_id": "req-p384-reload-1",
+            "approved": true,
+        }));
+        assert_eq!(signed_p384["ok"], Value::Bool(true));
+        let p384_resp_bytes = STANDARD
+            .decode(signed_p384["frame_b64"].as_str().unwrap())
+            .unwrap();
+        let p384_resp_msg = ClientStreamMessage::decode(p384_resp_bytes.as_slice()).unwrap();
+        let Some(client_stream_message::Payload::SignResponse(sr2)) = p384_resp_msg.payload else {
+            panic!("expected SignResponse for P-384");
+        };
+        assert!(sr2.approved);
+        p384_loaded
+            .verify_ssh_signature_blob(p384_challenge, &sr2.signature_blob)
             .unwrap();
     }
 
@@ -2956,5 +3060,146 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn test_wasm_generate_ssh_key_variants_and_sign() {
+        let user_sk = SigningKey::from_bytes(&[0x51; 32]);
+        let client_sk = SigningKey::from_bytes(&[0x52; 32]);
+        let relay_sk = SigningKey::from_bytes(&[0x53; 32]);
+        let user_pk = user_sk.verifying_key().to_bytes().to_vec();
+        let now_sec = 1_750_000_000u64;
+
+        let mut client_grant = NodeGrant {
+            user_id: derive_user_id(&user_pk),
+            user_pubkey: user_pk.clone(),
+            node_id: "variants-browser".to_string(),
+            role: NodeRole::Client as i32,
+            node_pubkey: client_sk.verifying_key().to_bytes().to_vec(),
+            issued_at_unix_sec: now_sec - 60,
+            expires_at_unix_sec: 0,
+            user_signature: Vec::new(),
+            user_cert: None,
+        };
+        sign_node_grant(&mut client_grant, &user_sk);
+        let bundle_str = EnrollmentBundle::new(
+            vec!["https://c1.sshcast.net".to_string()],
+            client_sk,
+            client_grant,
+        )
+        .encode()
+        .unwrap();
+
+        let mut engine = WasmWorkstationEngine::new();
+        assert_eq!(
+            engine.call_value(json!({
+                "op": "set_bundle",
+                "bundle_str": bundle_str,
+                "now_unix_sec": now_sec,
+            }))["ok"],
+            Value::Bool(true)
+        );
+
+        // Short seed fails for default P-384
+        let short_err = engine.call_value(json!({
+            "op": "generate_ssh_key",
+            "seed_b64": STANDARD.encode([0x11u8; 32]),
+        }));
+        assert_eq!(short_err["ok"], Value::Bool(false));
+
+        // Unsupported key_type fails cleanly
+        let bad_type = engine.call_value(json!({
+            "op": "generate_ssh_key",
+            "key_type": "ecdsa-sha2-nistp256",
+            "seed_b64": STANDARD.encode([0x11u8; 64]),
+        }));
+        assert_eq!(bad_type["ok"], Value::Bool(false));
+
+        // P-521 explicit
+        let p521_res = engine.call_value(json!({
+            "op": "generate_ssh_key",
+            "key_type": "ecdsa-sha2-nistp521",
+            "seed_b64": STANDARD.encode([0x66u8; 80]),
+            "comment": "p521@wasm",
+        }));
+        assert_eq!(p521_res["ok"], Value::Bool(true));
+        assert_eq!(p521_res["added_key"]["key_type"], "ecdsa-sha2-nistp521");
+        assert!(p521_res["added_key"]["authorized_key_line"]
+            .as_str()
+            .unwrap()
+            .starts_with("ecdsa-sha2-nistp521 "));
+
+        // Ed25519 legacy explicit
+        let ed_res = engine.call_value(json!({
+            "op": "generate_ssh_key",
+            "key_type": "ssh-ed25519",
+            "seed_b64": STANDARD.encode([0x77u8; 32]),
+            "comment": "ed@wasm",
+        }));
+        assert_eq!(ed_res["ok"], Value::Bool(true));
+        assert_eq!(ed_res["added_key"]["key_type"], "ssh-ed25519");
+
+        // Sign challenge with P-521 key
+        let p521_expected = LoadedSshKey::from_ecdsa_p521_seed(&[0x66u8; 80], "p521@wasm").unwrap();
+        let mut relay_grant = NodeGrant {
+            user_id: derive_user_id(&user_pk),
+            user_pubkey: user_pk,
+            node_id: "bastion.variants".to_string(),
+            role: NodeRole::Relay as i32,
+            node_pubkey: relay_sk.verifying_key().to_bytes().to_vec(),
+            issued_at_unix_sec: now_sec - 60,
+            expires_at_unix_sec: 0,
+            user_signature: Vec::new(),
+            user_cert: None,
+        };
+        sign_node_grant(&mut relay_grant, &user_sk);
+        let challenge = b"p521-challenge-payload";
+        let mut sign_req = SignRequest {
+            request_id: "req-p521-1".to_string(),
+            timestamp_unix_ms: now_sec * 1000,
+            key_blob: p521_expected.key_blob().to_vec(),
+            data: challenge.to_vec(),
+            flags: 0,
+            process_context: Some(ProcessContext {
+                hostname: "bastion.variants".to_string(),
+                uid: 1000,
+                pid: 99,
+                comm: "ssh".to_string(),
+                cmdline: "ssh db".to_string(),
+                cwd: "/home/user".to_string(),
+                ancestors: Vec::new(),
+            }),
+            ssh_auth_context: None,
+            relay_grant: Some(relay_grant),
+            relay_signature: Vec::new(),
+            auth: None,
+        };
+        sign_sign_request(&mut sign_req, &relay_sk).unwrap();
+        let frame = ServerStreamMessage {
+            payload: Some(server_stream_message::Payload::SignRequest(sign_req)),
+        };
+        assert_eq!(
+            engine.call_value(json!({
+                "op": "decode_server_frame",
+                "frame_b64": STANDARD.encode(frame.encode_to_vec()),
+                "now_unix_sec": now_sec,
+            }))["request"]["has_matching_key"],
+            Value::Bool(true)
+        );
+        let signed = engine.call_value(json!({
+            "op": "decide_sign_request",
+            "request_id": "req-p521-1",
+            "approved": true,
+        }));
+        assert_eq!(signed["ok"], Value::Bool(true));
+        let resp_bytes = STANDARD.decode(signed["frame_b64"].as_str().unwrap()).unwrap();
+        let resp_msg = ClientStreamMessage::decode(resp_bytes.as_slice()).unwrap();
+        let Some(client_stream_message::Payload::SignResponse(sr)) = resp_msg.payload else {
+            panic!("expected SignResponse");
+        };
+        assert!(sr.approved);
+        p521_expected
+            .verify_ssh_signature_blob(challenge, &sr.signature_blob)
+            .unwrap();
     }
 }

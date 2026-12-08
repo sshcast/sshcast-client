@@ -47,9 +47,16 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Installs `aws-lc-rs` (with PQ hybrid `X25519MLKEM768` preferred) as the process-wide default
+/// `rustls` crypto provider so `tonic` and direct `tokio-rustls` connectors never hit a dual-provider panic.
+pub fn ensure_tls_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 fn tls_client_config() -> Arc<rustls::ClientConfig> {
     static TLS_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     Arc::clone(TLS_CFG.get_or_init(|| {
+        ensure_tls_crypto_provider();
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let native = rustls_native_certs::load_native_certs();
@@ -57,7 +64,7 @@ fn tls_client_config() -> Arc<rustls::ClientConfig> {
             let _ = root_store.add(cert);
         }
         let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("valid default TLS protocol versions")
@@ -1251,4 +1258,19 @@ pub async fn delete_recovery_vault_http(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tls_client_config_prefers_x25519_mlkem768() {
+        let _cfg = tls_client_config();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 }

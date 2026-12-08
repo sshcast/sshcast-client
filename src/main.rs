@@ -198,7 +198,7 @@ enum Commands {
     },
     /// Validate an OpenSSH private key and register it in `client.toml` (`ssh_key_files` or `ssh_keys_inline`)
     AddKey {
-        /// Path to the OpenSSH private key file (e.g. `~/.ssh/id_ed25519`)
+        /// Path to the OpenSSH private key file (e.g. `~/.ssh/id_ecdsa` or `~/.ssh/id_ed25519`)
         #[arg(long = "ssh-key", visible_alias = "key-path")]
         ssh_key: PathBuf,
 
@@ -335,6 +335,7 @@ enum RecoveryAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    sshcast_client::operator::ensure_tls_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

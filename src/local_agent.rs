@@ -919,7 +919,7 @@ impl LocalAgentConnector {
     ) -> Result<PublicKey> {
         let trimmed_path = raw_path.trim();
         if trimmed_path.is_empty() {
-            anyhow::bail!("Please enter the path to an OpenSSH private key file (e.g. ~/.ssh/id_ed25519)");
+            anyhow::bail!("Please enter the path to an OpenSSH private key file (e.g. ~/.ssh/id_ecdsa or ~/.ssh/id_ed25519)");
         }
         let expanded = expand_tilde_path(trimmed_path);
         let pem = std::fs::read_to_string(&expanded).with_context(|| {

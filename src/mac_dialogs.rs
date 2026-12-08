@@ -2836,7 +2836,7 @@ pub fn show_ssh_keys_window() {
             mtm,
             &content_view,
             win_h,
-            "Private Key File Path (e.g. ~/.ssh/id_ed25519):",
+            "Private Key File Path (e.g. ~/.ssh/id_ecdsa or ~/.ssh/id_ed25519):",
             24.0,
             298.0,
             356.0,

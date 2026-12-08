@@ -3164,7 +3164,7 @@ unsafe extern "system" fn ssh_keys_wnd_proc(
 
             create_label(
                 hwnd,
-                "Private Key File Path (e.g. ~/.ssh/id_ed25519):",
+                "Private Key File Path (e.g. ~/.ssh/id_ecdsa or ~/.ssh/id_ed25519):",
                 24,
                 298,
                 356,
