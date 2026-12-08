@@ -1,4 +1,4 @@
-use ed25519_dalek::SigningKey;
+use sshcast_proto::crypto::{format_user_pubkey_token, parse_pubkey_token, IdentitySigningKey};
 use sshcast_client::config::{ClientConfig, KeyFilterConfig};
 use sshcast_client::coordinator::{handle_incoming_sign_request, WorkstationManager};
 use sshcast_client::enroll::{
@@ -140,7 +140,7 @@ fn test_keygen_and_grant_relay_and_client_bundles() {
 
     let kg = run_keygen(Some(&user_key_path), false).unwrap();
     assert!(kg.user_id.starts_with("sc_u_"));
-    assert!(kg.user_pubkey_token.starts_with("sc_pub_"));
+    assert!(kg.user_pubkey_token.starts_with("sc_pub2_"));
 
     let user_sk = load_user_signing_key(Some(&user_key_path)).unwrap();
 
@@ -203,11 +203,11 @@ fn test_keygen_and_grant_relay_and_client_bundles() {
     assert_eq!(written_cfg, sec_cfg_path);
     assert_eq!(written_key.as_deref(), Some(sec_key_path.as_path()));
     let sec_loaded_sk = load_user_signing_key(Some(&sec_key_path)).unwrap();
-    assert_eq!(sec_loaded_sk.to_bytes(), user_sk.to_bytes());
+    assert_eq!(&*sec_loaded_sk.seed_bytes(), &*user_sk.seed_bytes());
 
-    // 4. Export / Import user root key (scu1_<base64>) for an already-enrolled secondary workstation
+    // 4. Export / Import user root key (scu2_<base64>) for an already-enrolled secondary workstation
     let exported_scu = export_user_root_key(Some(&user_key_path)).unwrap();
-    assert!(exported_scu.starts_with("scu1_"));
+    assert!(exported_scu.starts_with("scu2_"));
     let imported_key_path = tmp.path().join("imported_user_key.toml");
     let imported_out = import_user_root_key(
         &exported_scu,
@@ -440,9 +440,9 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
     let tmp = TempDir::new().unwrap();
     let agent_endpoint = spawn_mock_local_ssh_agent(&tmp).await;
 
-    let user_sk = SigningKey::from_bytes(&[0x10; 32]);
-    let relay_sk = SigningKey::from_bytes(&[0x20; 32]);
-    let client_sk = SigningKey::from_bytes(&[0x30; 32]);
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x10; 48]);
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x20; 48]);
+    let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x30; 48]);
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -455,7 +455,7 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
         user_pubkey: Vec::new(),
         node_id: "server-x.infra.local".to_string(),
         role: NodeRole::Relay as i32,
-        node_pubkey: relay_sk.verifying_key().to_bytes().to_vec(),
+        node_pubkey: relay_sk.public_key_bytes(),
         issued_at_unix_sec: now_sec - 60,
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
@@ -468,7 +468,7 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
         user_pubkey: Vec::new(),
         node_id: "workstation-1".to_string(),
         role: NodeRole::Client as i32,
-        node_pubkey: client_sk.verifying_key().to_bytes().to_vec(),
+        node_pubkey: client_sk.public_key_bytes(),
         issued_at_unix_sec: now_sec - 60,
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
@@ -655,8 +655,8 @@ async fn test_zellij_local_proxy_dashboard_redirect_and_tunnel() {
     assert_eq!(path, "/sunduk/work");
     assert_eq!(host, "localhost:18080");
 
-    let user_sk = SigningKey::from_bytes(&[0x60; 32]);
-    let client_sk = SigningKey::from_bytes(&[0x61; 32]);
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x60; 48]);
+    let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x61; 48]);
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -667,7 +667,7 @@ async fn test_zellij_local_proxy_dashboard_redirect_and_tunnel() {
         user_pubkey: Vec::new(),
         node_id: "workstation-1".to_string(),
         role: NodeRole::Client as i32,
-        node_pubkey: client_sk.verifying_key().to_bytes().to_vec(),
+        node_pubkey: client_sk.public_key_bytes(),
         issued_at_unix_sec: now_sec - 60,
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
@@ -844,9 +844,9 @@ async fn test_builtin_ssh_agent_keys_without_os_agent() {
     let builtin_key = LoadedSshKey::generate_ed25519("builtin@browser-ready");
     std::fs::write(&key_file_path, builtin_key.to_openssh_pem()).unwrap();
 
-    let user_sk = SigningKey::from_bytes(&[0x70; 32]);
-    let relay_sk = SigningKey::from_bytes(&[0x71; 32]);
-    let client_sk = SigningKey::from_bytes(&[0x72; 32]);
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x70; 48]);
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x71; 48]);
+    let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x72; 48]);
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -859,7 +859,7 @@ async fn test_builtin_ssh_agent_keys_without_os_agent() {
         user_pubkey: Vec::new(),
         node_id: "relay-restrictive.local".to_string(),
         role: NodeRole::Relay as i32,
-        node_pubkey: relay_sk.verifying_key().to_bytes().to_vec(),
+        node_pubkey: relay_sk.public_key_bytes(),
         issued_at_unix_sec: now_sec - 60,
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
@@ -872,7 +872,7 @@ async fn test_builtin_ssh_agent_keys_without_os_agent() {
         user_pubkey: Vec::new(),
         node_id: "standalone-client".to_string(),
         role: NodeRole::Client as i32,
-        node_pubkey: client_sk.verifying_key().to_bytes().to_vec(),
+        node_pubkey: client_sk.public_key_bytes(),
         issued_at_unix_sec: now_sec - 60,
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
@@ -990,7 +990,7 @@ async fn test_builtin_ssh_agent_keys_without_os_agent() {
 
     // Also test the Tray UI key-management helpers (add from file, paste PEM, list held keys, remove, toggle OS agent)
     let ui_cfg_path = tmp.path().join("tray_client.toml");
-    let user_sk = SigningKey::from_bytes(&[0x80; 32]);
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x80; 48]);
     let bundle = mint_enrollment_bundle(
         &user_sk,
         "tray-workstation",
@@ -1102,7 +1102,7 @@ async fn test_operator_renewal_and_github_login_roundtrip() {
     assert!(cert_needs_renewal(Some(&expired), now_sec));
 
     // 2. Mock Operator HTTP server handling /api/v1/enroll/start, /api/v1/enroll/poll, and /api/v1/renew
-    let op_sk = SigningKey::from_bytes(&[0x91; 32]);
+    let op_sk = IdentitySigningKey::from_v2_master_seed(&[0x91; 48]);
     let op_sk_srv = op_sk.clone();
     let seen_stripped_cert = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen_stripped_srv = Arc::clone(&seen_stripped_cert);
@@ -1118,7 +1118,7 @@ async fn test_operator_renewal_and_github_login_roundtrip() {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            let mut buf = vec![0u8; 16384];
+            let mut buf = vec![0u8; 262144];
             let mut total = 0usize;
             loop {
                 let n = stream.read(&mut buf[total..]).await.unwrap_or(0);
@@ -1155,12 +1155,7 @@ async fn test_operator_renewal_and_github_login_roundtrip() {
 
             let resp_body = if path == "/api/v1/enroll/start" {
                 let val: serde_json::Value = serde_json::from_str(body).unwrap();
-                let pub_hex = val["user_pubkey"]
-                    .as_str()
-                    .unwrap()
-                    .strip_prefix("sc_pub_")
-                    .unwrap();
-                let user_pk = hex::decode(pub_hex).unwrap();
+                let user_pk = parse_pubkey_token(val["user_pubkey"].as_str().unwrap()).unwrap();
                 let mut cert = UserCert {
                     user_id: derive_user_id(&user_pk),
                     user_pubkey: user_pk,
@@ -1288,7 +1283,7 @@ struct MockOperatorEnrollSession {
 }
 
 struct MockOperatorState {
-    op_sk: SigningKey,
+    op_sk: IdentitySigningKey,
     github_login: String,
     existing_user_pubkey: String,
     recovery_vault: Option<(sshcast_client::pairing::RecoveryVaultBlob, i64)>,
@@ -1302,7 +1297,7 @@ struct MockOperatorState {
 async fn read_http_request_parts(
     stream: &mut tokio::net::TcpStream,
 ) -> Option<(String, String, Vec<(String, String)>, String)> {
-    let mut buf = vec![0u8; 32768];
+    let mut buf = vec![0u8; 262144];
     let mut total = 0usize;
     loop {
         let n = stream.read(&mut buf[total..]).await.unwrap_or(0);
@@ -1369,12 +1364,12 @@ fn verify_mock_operator_node_auth(
     )
     .unwrap();
     let grant = node_auth.grant.unwrap();
-    let got_tok = format!("sc_pub_{}", hex::encode(&grant.user_pubkey));
+    let got_tok = format_user_pubkey_token(&grant.user_pubkey).unwrap();
     assert_eq!(got_tok, expected_user_pubkey_token);
     grant
 }
 
-fn sign_mock_user_cert(op_sk: &SigningKey, user_pubkey: &[u8], now_sec: u64) -> String {
+fn sign_mock_user_cert(op_sk: &IdentitySigningKey, user_pubkey: &[u8], now_sec: u64) -> String {
     use sshcast_proto::bundle::encode_user_cert_token;
     use sshcast_proto::crypto::{derive_user_id, sign_user_cert};
     use sshcast_proto::v1::UserCert;
@@ -1392,19 +1387,17 @@ fn sign_mock_user_cert(op_sk: &SigningKey, user_pubkey: &[u8], now_sec: u64) -> 
 }
 
 async fn spawn_mock_operator(
-    existing_user_sk: &SigningKey,
+    existing_user_sk: &IdentitySigningKey,
     github_login: &str,
 ) -> (
     String,
     Arc<tokio::sync::Mutex<MockOperatorState>>,
     tokio::task::JoinHandle<()>,
 ) {
-    let existing_user_pubkey = format!(
-        "sc_pub_{}",
-        hex::encode(existing_user_sk.verifying_key().to_bytes())
-    );
+    let existing_user_pubkey =
+        format_user_pubkey_token(&existing_user_sk.public_key_bytes()).unwrap();
     let state = Arc::new(tokio::sync::Mutex::new(MockOperatorState {
-        op_sk: SigningKey::from_bytes(&[0x92; 32]),
+        op_sk: IdentitySigningKey::from_v2_master_seed(&[0x92; 48]),
         github_login: github_login.to_string(),
         existing_user_pubkey,
         recovery_vault: None,
@@ -1457,10 +1450,7 @@ async fn spawn_mock_operator(
 
                     let (status, cert_token) =
                         if candidate_user_pubkey == st.existing_user_pubkey {
-                            let pub_raw = hex::decode(
-                                candidate_user_pubkey.strip_prefix("sc_pub_").unwrap(),
-                            )
-                            .unwrap();
+                            let pub_raw = parse_pubkey_token(&candidate_user_pubkey).unwrap();
                             (
                                 "approved".to_string(),
                                 sign_mock_user_cert(&st.op_sk, &pub_raw, now_sec),
@@ -1614,12 +1604,7 @@ async fn spawn_mock_operator(
                     let op_sk_clone = st.op_sk.clone();
                     if let Some(sess) = st.sessions.get_mut(&state_id) {
                         assert_eq!(bearer.as_deref(), Some(sess.poll_token.as_str()));
-                        let new_pub_hex = sess
-                            .candidate_user_pubkey
-                            .strip_prefix("sc_pub_")
-                            .unwrap()
-                            .to_string();
-                        let new_pub_raw = hex::decode(&new_pub_hex).unwrap();
+                        let new_pub_raw = parse_pubkey_token(&sess.candidate_user_pubkey).unwrap();
                         let cert_tok = sign_mock_user_cert(&op_sk_clone, &new_pub_raw, now_sec);
                         sess.status = "approved".to_string();
                         sess.cert_token = cert_tok.clone();
@@ -1791,9 +1776,9 @@ async fn test_device_pairing_handoff_end_to_end() {
     };
     use sshcast_client::pairing::{compute_pairing_sas_code, create_encrypted_pairing_handoff};
 
-    let user_sk_a = SigningKey::from_bytes(&[0xA1; 32]);
-    let user_pk_a = user_sk_a.verifying_key().to_bytes();
-    let user_pub_token_a = format!("sc_pub_{}", hex::encode(user_pk_a));
+    let user_sk_a = IdentitySigningKey::from_v2_master_seed(&[0xA1; 48]);
+    let user_pk_a = user_sk_a.public_key_bytes();
+    let user_pub_token_a = format_user_pubkey_token(&user_pk_a).unwrap();
     let coord_url = "https://coord.example.com".to_string();
 
     let bundle_a = mint_enrollment_bundle(
@@ -1853,16 +1838,10 @@ async fn test_device_pairing_handoff_end_to_end() {
     assert_eq!(req.node_name, "workstation-b");
     assert_eq!(req.github_login, "octocat");
 
-    let req_node_pub: [u8; 32] = STANDARD
-        .decode(&req.node_pubkey_b64)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let req_eph_pub: [u8; 32] = STANDARD
-        .decode(&req.eph_x25519_pub_b64)
-        .unwrap()
-        .try_into()
-        .unwrap();
+    let req_node_pub = STANDARD.decode(&req.node_pubkey_b64).unwrap();
+    assert_eq!(req_node_pub.len(), 2050);
+    let req_eph_pub = STANDARD.decode(&req.eph_x25519_pub_b64).unwrap();
+    assert_eq!(req_eph_pub.len(), 1282);
     let sas_a = compute_pairing_sas_code(&user_pk_a, &req_eph_pub);
     assert_eq!(sas_a, info.sas_code);
 
@@ -1911,7 +1890,7 @@ async fn test_device_pairing_handoff_end_to_end() {
     assert!(cfg_path_b.exists());
 
     let loaded_sk_b = load_user_signing_key(Some(&key_path_b)).unwrap();
-    assert_eq!(loaded_sk_b.to_bytes(), user_sk_a.to_bytes());
+    assert_eq!(&*loaded_sk_b.seed_bytes(), &*user_sk_a.seed_bytes());
 
     let (_, uk_b) = UserKeyFile::load(Some(&key_path_b)).unwrap();
     assert!(uk_b.user_cert_token.is_some());
@@ -1980,9 +1959,9 @@ async fn test_recovery_vault_upload_status_unlock_and_delete() {
     };
     use sshcast_client::pairing::{encrypt_recovery_vault, ScryptParams, VaultDecryptError};
 
-    let user_sk_a = SigningKey::from_bytes(&[0xB2; 32]);
-    let user_pk_a = user_sk_a.verifying_key().to_bytes();
-    let user_pub_token_a = format!("sc_pub_{}", hex::encode(user_pk_a));
+    let user_sk_a = IdentitySigningKey::from_v2_master_seed(&[0xB2; 48]);
+    let user_pk_a = user_sk_a.public_key_bytes();
+    let user_pub_token_a = format_user_pubkey_token(&user_pk_a).unwrap();
     let coord_url = "https://coord.example.com".to_string();
 
     let bundle_a = mint_enrollment_bundle(
@@ -2073,7 +2052,7 @@ async fn test_recovery_vault_upload_status_unlock_and_delete() {
     assert!(cfg_path_b.exists());
 
     let loaded_sk_b = load_user_signing_key(Some(&key_path_b)).unwrap();
-    assert_eq!(loaded_sk_b.to_bytes(), user_sk_a.to_bytes());
+    assert_eq!(&*loaded_sk_b.seed_bytes(), &*user_sk_a.seed_bytes());
     let (_, uk_b) = UserKeyFile::load(Some(&key_path_b)).unwrap();
     assert!(uk_b.user_cert_token.is_some());
 
@@ -2105,8 +2084,8 @@ async fn test_confirm_replace_lost_root_key_flow() {
         EnrollPollStep,
     };
 
-    let lost_user_sk = SigningKey::from_bytes(&[0xC3; 32]);
-    let lost_user_pk = lost_user_sk.verifying_key().to_bytes();
+    let lost_user_sk = IdentitySigningKey::from_v2_master_seed(&[0xC3; 48]);
+    let lost_user_pk = lost_user_sk.public_key_bytes();
     let coord_url = "https://coord.example.com".to_string();
 
     let (op_url, op_state, srv_handle) = spawn_mock_operator(&lost_user_sk, "octocat").await;
@@ -2150,7 +2129,7 @@ async fn test_confirm_replace_lost_root_key_flow() {
     assert_eq!(outcome.user_pubkey_token, stale_out.user_pubkey_token);
     assert_ne!(
         outcome.user_pubkey_token,
-        format!("sc_pub_{}", hex::encode(lost_user_pk))
+        format_user_pubkey_token(&lost_user_pk).unwrap()
     );
 
     let (_, uk_b) = UserKeyFile::load(Some(&key_path_b)).unwrap();
@@ -2160,7 +2139,7 @@ async fn test_confirm_replace_lost_root_key_flow() {
     assert_eq!(cfg_b.grant.node_id, "workstation-reset");
     assert_eq!(
         cfg_b.grant.user_pubkey,
-        stale_sk.verifying_key().to_bytes().to_vec()
+        stale_sk.public_key_bytes()
     );
     assert!(cfg_b.grant.user_cert.is_some());
     assert_eq!(cfg_b.operator_url.as_deref(), Some(op_url.as_str()));
@@ -2172,7 +2151,7 @@ async fn test_confirm_replace_lost_root_key_flow() {
     let fresh_cfg = tmp_fresh.path().join("client.toml");
     // Reset operator's existing key back to lost_user_sk for this second check.
     op_state.lock().await.existing_user_pubkey =
-        format!("sc_pub_{}", hex::encode(lost_user_pk));
+        format_user_pubkey_token(&lost_user_pk).unwrap();
 
     let started_fresh = start_github_enrollment(
         &["https://coord.example.com".to_string()],
@@ -2216,8 +2195,8 @@ async fn test_cli_recovery_and_interactive_login_subprocesses() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let user_sk_a = SigningKey::from_bytes(&[0xD4; 32]);
-    let user_pk_a = user_sk_a.verifying_key().to_bytes();
+    let user_sk_a = IdentitySigningKey::from_v2_master_seed(&[0xD4; 48]);
+    let user_pk_a = user_sk_a.public_key_bytes();
     let coord_url = "https://coord.example.com".to_string();
 
     let (op_url, _op_state, srv_handle) = spawn_mock_operator(&user_sk_a, "octocat").await;
@@ -2341,7 +2320,7 @@ async fn test_cli_recovery_and_interactive_login_subprocesses() {
     assert!(!login_stdout.contains("sshcast-client recovery set"));
 
     let loaded_sk_b = load_user_signing_key(Some(&key_b)).unwrap();
-    assert_eq!(loaded_sk_b.to_bytes(), user_sk_a.to_bytes());
+    assert_eq!(&*loaded_sk_b.seed_bytes(), &*user_sk_a.seed_bytes());
     let loaded_cfg_b = ClientConfig::load(Some(&cfg_b)).unwrap();
     assert_eq!(loaded_cfg_b.grant.node_id, "workstation-b-cli");
     assert_eq!(loaded_cfg_b.grant.user_pubkey, user_pk_a);
@@ -2409,10 +2388,10 @@ async fn test_workstation_manager_background_pairing_listener_approves_peer() {
         }
     }
 
-    let user_sk_a = SigningKey::from_bytes(&[0xE5; 32]);
-    let user_pk_a = user_sk_a.verifying_key().to_bytes();
+    let user_sk_a = IdentitySigningKey::from_v2_master_seed(&[0xE5; 48]);
+    let user_pk_a = user_sk_a.public_key_bytes();
     let user_id_a = derive_user_id(&user_pk_a);
-    let user_pub_token_a = format!("sc_pub_{}", hex::encode(user_pk_a));
+    let user_pub_token_a = format_user_pubkey_token(&user_pk_a).unwrap();
     let coord_url = "http://127.0.0.1:1".to_string();
 
     let (op_url, _op_state, srv_handle) = spawn_mock_operator(&user_sk_a, "octocat").await;
@@ -2530,7 +2509,7 @@ async fn test_workstation_manager_background_pairing_listener_approves_peer() {
     assert!(cfg_path_b.exists());
 
     let loaded_sk_b = load_user_signing_key(Some(&key_path_b)).unwrap();
-    assert_eq!(loaded_sk_b.to_bytes(), user_sk_a.to_bytes());
+    assert_eq!(&*loaded_sk_b.seed_bytes(), &*user_sk_a.seed_bytes());
     let (_, uk_b) = UserKeyFile::load(Some(&key_path_b)).unwrap();
     assert!(uk_b.user_cert_token.is_some());
 
@@ -2585,7 +2564,7 @@ async fn test_workstation_manager_pairing_listener_skips_without_root_key_and_di
         }
     }
 
-    let user_sk_a = SigningKey::from_bytes(&[0xF6; 32]);
+    let user_sk_a = IdentitySigningKey::from_v2_master_seed(&[0xF6; 48]);
     let coord_url = "http://127.0.0.1:1".to_string();
     let (op_url, _op_state, srv_handle) = spawn_mock_operator(&user_sk_a, "octocat").await;
 

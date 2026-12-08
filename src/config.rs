@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ed25519_dalek::SigningKey;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use sshcast_proto::bundle::EnrollmentBundle;
+use sshcast_proto::crypto::IdentitySigningKey;
 use sshcast_proto::v1::NodeGrant;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 fn default_heartbeat_secs() -> u64 {
     25 // 25 seconds (keeps Cloudflare/Nginx HTTP/2 streams warm)
@@ -39,9 +40,9 @@ pub struct KeyFilterConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserKeyFile {
     pub user_id: String,
-    /// `sc_pub_<hex>` representation for `server.toml` `allowed_user_pubkeys` or operator signing
+    /// `sc_pub2_<b64url>` (or legacy `sc_pub_<hex>`) representation for `server.toml` `allowed_user_pubkeys` or operator signing
     pub user_pubkey_token: String,
-    /// Base64 URL-safe encoded 32-byte Ed25519 root private key seed
+    /// Base64 URL-safe encoded 49-byte v2 hybrid master seed (or 32-byte legacy Ed25519 seed)
     pub user_privkey_seed_b64: String,
     /// Optional operator-signed `sc_cert_<base64>` user certificate token
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,7 +67,7 @@ impl UserKeyFile {
 pub struct ClientConfigFile {
     /// Coordinator server URLs (e.g. ["https://coord1.example.com", "https://coord2.example.com"])
     pub servers: Vec<String>,
-    /// Base64 URL-safe encoded 32-byte Ed25519 private key seed for this workstation node
+    /// Base64 URL-safe encoded 49-byte v2 hybrid master seed (or 32-byte legacy Ed25519 seed) for this workstation node
     pub node_privkey_seed_b64: String,
     /// Base64 URL-safe encoded protobuf `NodeGrant` (`role = NODE_ROLE_CLIENT`)
     pub grant_proto_b64: String,
@@ -105,7 +106,7 @@ pub struct ClientConfigFile {
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     pub servers: Vec<String>,
-    pub node_signing_key: SigningKey,
+    pub node_signing_key: IdentitySigningKey,
     pub grant: NodeGrant,
     pub local_agent_socket: Option<String>,
     pub heartbeat_interval_secs: u64,
@@ -163,7 +164,7 @@ impl ClientConfigFile {
             .expect("prost encode cannot fail on Vec");
         Self {
             servers: bundle.servers.clone(),
-            node_privkey_seed_b64: URL_SAFE_NO_PAD.encode(bundle.node_signing_key.to_bytes()),
+            node_privkey_seed_b64: URL_SAFE_NO_PAD.encode(&*bundle.node_signing_key.seed_bytes()),
             grant_proto_b64: URL_SAFE_NO_PAD.encode(grant_bytes),
             local_agent_socket: None,
             heartbeat_interval_secs: default_heartbeat_secs(),
@@ -226,13 +227,16 @@ impl ClientConfig {
         if file.servers.is_empty() {
             anyhow::bail!("client configuration must specify at least one coordinator server URL");
         }
-        let seed_vec = URL_SAFE_NO_PAD
-            .decode(file.node_privkey_seed_b64.trim())
-            .context("invalid base64 in node_privkey_seed_b64")?;
-        let seed: [u8; 32] = seed_vec
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("node_privkey_seed_b64 must decode to 32 bytes"))?;
-        let node_signing_key = SigningKey::from_bytes(&seed);
+        let seed_vec = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(file.node_privkey_seed_b64.trim())
+                .context("invalid base64 in node_privkey_seed_b64")?,
+        );
+        let node_signing_key = IdentitySigningKey::from_seed_bytes(&seed_vec).map_err(|_| {
+            anyhow::anyhow!(
+                "node_privkey_seed_b64 must decode to a 49-byte v2 hybrid seed or 32-byte Ed25519 seed"
+            )
+        })?;
 
         let grant_bytes = URL_SAFE_NO_PAD
             .decode(file.grant_proto_b64.trim())

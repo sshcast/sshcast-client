@@ -275,7 +275,7 @@ fn build_approval_alert(mtm: MainThreadMarker, details: &PromptDetails) -> Retai
         details.verified_host
     )));
     alert.setInformativeText(&NSString::from_str(
-        "End-to-end Ed25519 signature verified against your user root key.",
+        "End-to-end cryptographic signature verified against your user root key.",
     ));
 
     let cwd_display = if details.cwd.is_empty() {
@@ -690,9 +690,10 @@ pub fn spawn_status_dialog(ctx: Arc<TraySharedContext>) {
 
         let cert_str = match &cfg.grant.user_cert {
             Some(cert) => {
-                let op_hex = hex::encode(&cert.operator_pubkey);
-                let short_op = &op_hex[..12.min(op_hex.len())];
-                format!("Certified (sc_op_pub_{short_op}...)")
+                let op_tok = sshcast_proto::crypto::format_operator_pubkey_token(&cert.operator_pubkey)
+                    .unwrap_or_else(|_| format!("sc_op_pub_{}", hex::encode(&cert.operator_pubkey)));
+                let short_op = &op_tok[..22.min(op_tok.len())];
+                format!("Certified ({short_op}...)")
             }
             None => "None (static public key)".to_string(),
         };

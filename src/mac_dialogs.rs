@@ -19,7 +19,8 @@ use objc2_foundation::{
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use sshcast_proto::bundle::USER_CERT_PREFIX;
+use sshcast_proto::bundle::{BUNDLE_PREFIX, BUNDLE_PREFIX_V2, USER_CERT_PREFIX};
+use sshcast_proto::crypto::{format_operator_pubkey_token, IdentitySigningKey};
 use sshcast_proto::v1::NodeRole;
 
 use crate::config::{default_client_config_path, ClientConfig, ClientConfigFile, UserKeyFile};
@@ -27,7 +28,7 @@ use crate::enroll::{
     decode_enrollment_bundle_token, encode_enrollment_bundle_token, export_user_root_key,
     import_user_cert, import_user_root_key, load_user_cert, load_user_signing_key,
     mint_enrollment_bundle, run_keygen, write_client_config_and_optional_root_key,
-    write_client_config_from_bundle, USER_KEY_TOKEN_PREFIX,
+    write_client_config_from_bundle, USER_KEY_TOKEN_PREFIX, USER_KEY_TOKEN_PREFIX_V2,
 };
 use crate::mac_native::{
     confirm_action_dialog, confirm_overwrite_dialog, get_tray_context, reload_tray_configuration,
@@ -82,10 +83,11 @@ fn format_root_key_allowlist() -> Option<String> {
 
 fn format_user_cert_status(cfg_path: Option<&std::path::Path>) -> Option<String> {
     let cert = load_user_cert(None, cfg_path)?;
-    let op_hex = hex::encode(&cert.operator_pubkey);
-    let short_op = &op_hex[..12.min(op_hex.len())];
+    let op_tok = format_operator_pubkey_token(&cert.operator_pubkey)
+        .unwrap_or_else(|_| format!("sc_op_pub_{}", hex::encode(&cert.operator_pubkey)));
+    let short_op = &op_tok[..22.min(op_tok.len())];
     Some(format!(
-        "Certified by sc_op_pub_{short_op}... (User: {})",
+        "Certified by {short_op}... (User: {})",
         cert.user_id
     ))
 }
@@ -829,7 +831,9 @@ define_class!(
                 let token = clip
                     .split_whitespace()
                     .find(|w| {
-                        w.starts_with("sc1_")
+                        w.starts_with(BUNDLE_PREFIX_V2)
+                            || w.starts_with(BUNDLE_PREFIX)
+                            || w.starts_with(USER_KEY_TOKEN_PREFIX_V2)
                             || w.starts_with(USER_KEY_TOKEN_PREFIX)
                             || w.starts_with(USER_CERT_PREFIX)
                     })
@@ -856,7 +860,9 @@ define_class!(
             let token = raw_input
                 .split_whitespace()
                 .find(|w| {
-                    w.starts_with("sc1_")
+                    w.starts_with(BUNDLE_PREFIX_V2)
+                        || w.starts_with(BUNDLE_PREFIX)
+                        || w.starts_with(USER_KEY_TOKEN_PREFIX_V2)
                         || w.starts_with(USER_KEY_TOKEN_PREFIX)
                         || w.starts_with(USER_CERT_PREFIX)
                 })
@@ -865,7 +871,7 @@ define_class!(
                 show_tray_error_dialog(
                     "Validation Error",
                     "Enrollment Bundle is empty",
-                    "Please paste an sc1_<base64> client enrollment bundle (or scu1_ root key / sc_cert_ certificate) first.",
+                    "Please paste an sc2_/sc1_ client enrollment bundle (or scu2_/scu1_ root key / sc_cert_ certificate) first.",
                 );
                 return;
             }
@@ -902,7 +908,9 @@ define_class!(
                 return;
             }
 
-            if token.starts_with(USER_KEY_TOKEN_PREFIX) {
+            if token.starts_with(USER_KEY_TOKEN_PREFIX_V2)
+                || token.starts_with(USER_KEY_TOKEN_PREFIX)
+            {
                 match import_user_root_key(token, None, cfg_path.as_deref(), true) {
                     Ok(out) => {
                         let status = format_user_cert_status(cfg_path.as_deref());
@@ -924,7 +932,7 @@ define_class!(
                     Err(e) => {
                         show_tray_error_dialog(
                             "Root Key Import Failed",
-                            "Failed to import scu1_ user root key",
+                            "Failed to import user root key",
                             &format!("{e:#}"),
                         );
                     }
@@ -937,7 +945,7 @@ define_class!(
                 Err(e) => {
                     show_tray_error_dialog(
                         "Invalid Bundle",
-                        "Failed to decode sc1_ enrollment bundle",
+                        "Failed to decode enrollment bundle",
                         &format!("{e:#}"),
                     );
                     return;
@@ -1483,9 +1491,9 @@ define_class!(
                 match export_user_root_key(None) {
                     Ok(tok) => {
                         let msg = if copy_to_clipboard(&tok) {
-                            "Copied scu1_ user root key to clipboard (paste on secondary workstation)!"
+                            "Copied user root key to clipboard (paste on secondary workstation)!"
                         } else {
-                            "Failed to copy scu1_ root key to clipboard."
+                            "Failed to copy root key to clipboard."
                         };
                         BUNDLE_WINDOW.with(|cell| {
                             if let Some(ref w) = *cell.borrow() {
@@ -1505,7 +1513,7 @@ define_class!(
                 let Some(clip) = paste_from_clipboard() else {
                     show_tray_error_dialog(
                         "Clipboard Empty",
-                        "No scu1_ root key token found on clipboard",
+                        "No scu2_/scu1_ root key token found on clipboard",
                         "On your primary workstation, open 'Generate Enrollment Bundle' and click 'Copy Root Key', then click 'Paste Root Key' here.",
                     );
                     return;
@@ -1532,7 +1540,7 @@ define_class!(
                     Err(e) => {
                         show_tray_error_dialog(
                             "Import Root Key Failed",
-                            "Failed to import scu1_ user root key from clipboard",
+                            "Failed to import user root key from clipboard",
                             &format!("{e:#}"),
                         );
                     }
@@ -2987,7 +2995,7 @@ fn load_tray_user_key_file(
 
 fn load_tray_user_signing_key(
     config_path: Option<&std::path::Path>,
-) -> anyhow::Result<ed25519_dalek::SigningKey> {
+) -> anyhow::Result<IdentitySigningKey> {
     if let Some(sibling) = resolve_tray_user_key_path(config_path) {
         if let Ok(sk) = load_user_signing_key(Some(&sibling)) {
             return Ok(sk);
@@ -3850,7 +3858,7 @@ define_class!(
                     (|| -> anyhow::Result<(i64, String)> {
                         let cfg = ClientConfig::load(cfg_path.as_deref())?;
                         let user_sk = load_tray_user_signing_key(cfg_path.as_deref())?;
-                        if user_sk.verifying_key().to_bytes().as_slice()
+                        if user_sk.public_key_bytes().as_slice()
                             != cfg.grant.user_pubkey.as_slice()
                         {
                             anyhow::bail!(

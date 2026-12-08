@@ -1,18 +1,19 @@
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 use prost::Message;
 use sshcast_proto::bundle::{
-    decode_user_cert_token, encode_user_cert_token, EnrollmentBundle,
+    decode_user_cert_token, encode_user_cert_token, EnrollmentBundle, BUNDLE_PREFIX,
+    BUNDLE_PREFIX_V2,
 };
 use sshcast_proto::crypto::{
-    derive_user_id, sign_node_grant, verify_node_grant, verify_user_cert,
+    derive_user_id, format_user_pubkey_token, sign_node_grant, verify_node_grant, verify_user_cert,
+    IdentitySigningKey,
 };
 use sshcast_proto::v1::{NodeGrant, NodeRole, UserCert};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 use crate::config::{
     atomic_write_private_file, default_client_config_path, default_user_key_path, ClientConfig,
@@ -20,6 +21,7 @@ use crate::config::{
 };
 
 pub const USER_KEY_TOKEN_PREFIX: &str = "scu1_";
+pub const USER_KEY_TOKEN_PREFIX_V2: &str = "scu2_";
 pub const BUNDLE_ROOT_KEY_SUFFIX_SEP: &str = ".rk_";
 
 #[derive(Debug, Clone)]
@@ -29,9 +31,9 @@ pub struct KeygenOutcome {
     pub user_pubkey_token: String,
 }
 
-/// Saves a User Root Ed25519 keypair to `user_key.toml` with `0600` permissions.
+/// Saves a User Root keypair (v2 hybrid or legacy v1 Ed25519) to `user_key.toml` with `0600` permissions.
 pub fn save_user_signing_key(
-    signing_key: &SigningKey,
+    signing_key: &IdentitySigningKey,
     output_path: Option<&Path>,
     force: bool,
 ) -> Result<KeygenOutcome> {
@@ -57,9 +59,10 @@ pub fn save_user_signing_key(
         }
     }
 
-    let pubkey_bytes = signing_key.verifying_key().to_bytes();
+    let pubkey_bytes = signing_key.public_key_bytes();
     let user_id = derive_user_id(&pubkey_bytes);
-    let user_pubkey_token = format!("sc_pub_{}", hex::encode(pubkey_bytes));
+    let user_pubkey_token = format_user_pubkey_token(&pubkey_bytes)
+        .context("failed to format user public key token")?;
 
     let existing_cert_token = UserKeyFile::load(Some(&path))
         .ok()
@@ -74,7 +77,7 @@ pub fn save_user_signing_key(
     let file = UserKeyFile {
         user_id: user_id.clone(),
         user_pubkey_token: user_pubkey_token.clone(),
-        user_privkey_seed_b64: URL_SAFE_NO_PAD.encode(signing_key.to_bytes()),
+        user_privkey_seed_b64: URL_SAFE_NO_PAD.encode(&*signing_key.seed_bytes()),
         user_cert_token: existing_cert_token,
     };
 
@@ -88,40 +91,59 @@ pub fn save_user_signing_key(
     })
 }
 
-/// Generates a new User Root Ed25519 keypair and saves it to `user_key.toml` with `0600` permissions.
+/// Generates a new Protocol v2 hybrid (P-384 + ML-DSA-65) User Root keypair and saves it to `user_key.toml` with `0600` permissions.
 pub fn run_keygen(output_path: Option<&Path>, force: bool) -> Result<KeygenOutcome> {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = IdentitySigningKey::generate();
     save_user_signing_key(&signing_key, output_path, force)
 }
 
-/// Exports the local `user_key.toml` as a compact single-line `scu1_<base64>` token.
+/// Exports the local `user_key.toml` as a compact single-line `scu2_<base64>` (or legacy `scu1_<base64>`) token.
 pub fn export_user_root_key(key_path: Option<&Path>) -> Result<String> {
     let sk = load_user_signing_key(key_path)?;
+    let prefix = if sk.is_legacy_ed25519() {
+        USER_KEY_TOKEN_PREFIX
+    } else {
+        USER_KEY_TOKEN_PREFIX_V2
+    };
     Ok(format!(
-        "{USER_KEY_TOKEN_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(sk.to_bytes())
+        "{prefix}{}",
+        URL_SAFE_NO_PAD.encode(&*sk.seed_bytes())
     ))
 }
 
-/// Decodes a `scu1_<base64>` user root key token into an Ed25519 `SigningKey`.
-pub fn decode_user_root_key_token(token: &str) -> Result<SigningKey> {
+/// Decodes a `scu2_<base64>` or legacy `scu1_<base64>` user root key token into an `IdentitySigningKey`.
+pub fn decode_user_root_key_token(token: &str) -> Result<IdentitySigningKey> {
     let trimmed = token
         .split_whitespace()
-        .find(|w| w.starts_with(USER_KEY_TOKEN_PREFIX))
+        .find(|w| w.starts_with(USER_KEY_TOKEN_PREFIX_V2) || w.starts_with(USER_KEY_TOKEN_PREFIX))
         .unwrap_or(token.trim());
-    let b64 = trimmed
-        .strip_prefix(USER_KEY_TOKEN_PREFIX)
-        .ok_or_else(|| anyhow::anyhow!("user root key token must start with '{USER_KEY_TOKEN_PREFIX}'"))?;
-    let seed_vec = URL_SAFE_NO_PAD
-        .decode(b64.trim())
-        .context("invalid base64 in scu1_ user root key token")?;
-    let seed: [u8; 32] = seed_vec
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("scu1_ user root key token must decode to 32 bytes"))?;
-    Ok(SigningKey::from_bytes(&seed))
+    let (is_v2, b64) = if let Some(rest) = trimmed.strip_prefix(USER_KEY_TOKEN_PREFIX_V2) {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix(USER_KEY_TOKEN_PREFIX) {
+        (false, rest)
+    } else {
+        anyhow::bail!(
+            "user root key token must start with '{USER_KEY_TOKEN_PREFIX_V2}' or '{USER_KEY_TOKEN_PREFIX}'"
+        );
+    };
+    let seed_vec = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(b64.trim())
+            .context("invalid base64 in user root key token")?,
+    );
+    let sk = IdentitySigningKey::from_seed_bytes(&seed_vec).map_err(|_| {
+        anyhow::anyhow!("user root key token seed length or algorithm tag is invalid")
+    })?;
+    if is_v2 && sk.is_legacy_ed25519() {
+        anyhow::bail!("scu2_ user root key token must decode to a 49-byte v2 hybrid seed");
+    }
+    if !is_v2 && !sk.is_legacy_ed25519() {
+        anyhow::bail!("scu1_ user root key token must decode to a 32-byte Ed25519 seed");
+    }
+    Ok(sk)
 }
 
-/// Imports a `scu1_<base64>` user root key token, verifying it against `client.toml` if this
+/// Imports a `scu2_<base64>` or `scu1_<base64>` user root key token, verifying it against `client.toml` if this
 /// workstation is already enrolled, and writes `user_key.toml`.
 pub fn import_user_root_key(
     token: &str,
@@ -130,7 +152,7 @@ pub fn import_user_root_key(
     force: bool,
 ) -> Result<KeygenOutcome> {
     let signing_key = decode_user_root_key_token(token)?;
-    let pubkey_bytes = signing_key.verifying_key().to_bytes();
+    let pubkey_bytes = signing_key.public_key_bytes();
     let imported_user_id = derive_user_id(&pubkey_bytes);
 
     if let Ok(cfg) = ClientConfig::load(config_path) {
@@ -148,7 +170,7 @@ pub fn import_user_root_key(
     save_user_signing_key(&signing_key, key_path, force)
 }
 
-pub fn load_user_signing_key(key_path: Option<&Path>) -> Result<SigningKey> {
+pub fn load_user_signing_key(key_path: Option<&Path>) -> Result<IdentitySigningKey> {
     let path = match key_path {
         Some(p) => p.to_path_buf(),
         None => default_user_key_path()?,
@@ -161,13 +183,16 @@ pub fn load_user_signing_key(key_path: Option<&Path>) -> Result<SigningKey> {
     })?;
     let file: UserKeyFile =
         toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
-    let seed_vec = URL_SAFE_NO_PAD
-        .decode(file.user_privkey_seed_b64.trim())
-        .context("invalid base64 in user_privkey_seed_b64")?;
-    let seed: [u8; 32] = seed_vec
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("user_privkey_seed_b64 must decode to 32 bytes"))?;
-    Ok(SigningKey::from_bytes(&seed))
+    let seed_vec = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(file.user_privkey_seed_b64.trim())
+            .context("invalid base64 in user_privkey_seed_b64")?,
+    );
+    IdentitySigningKey::from_seed_bytes(&seed_vec).map_err(|_| {
+        anyhow::anyhow!(
+            "user_privkey_seed_b64 must decode to a 49-byte v2 hybrid seed or 32-byte Ed25519 seed"
+        )
+    })
 }
 
 pub fn load_user_cert(key_path: Option<&Path>, config_path: Option<&Path>) -> Option<UserCert> {
@@ -209,7 +234,7 @@ pub fn import_user_cert(
 
     if let Ok((kp, mut key_file)) = UserKeyFile::load(key_path) {
         let sk = load_user_signing_key(Some(&kp))?;
-        let pk_bytes = sk.verifying_key().to_bytes();
+        let pk_bytes = sk.public_key_bytes();
         if cert.user_pubkey.as_slice() != pk_bytes.as_slice() {
             anyhow::bail!(
                 "certificate user_pubkey ({}) does not match local user_key.toml ({})",
@@ -268,9 +293,9 @@ pub fn persist_user_cert(
     Ok((kp, cp))
 }
 
-/// Mints a signed `NodeGrant` and returns an `EnrollmentBundle` (`sc1_<base64>`) for a target relay or workstation.
+/// Mints a signed `NodeGrant` and returns an `EnrollmentBundle` (`sc2_<base64>`) for a target relay or workstation.
 pub fn mint_enrollment_bundle(
-    user_signing_key: &SigningKey,
+    user_signing_key: &IdentitySigningKey,
     node_id: &str,
     role: NodeRole,
     servers: Vec<String>,
@@ -287,7 +312,7 @@ pub fn mint_enrollment_bundle(
 }
 
 pub fn mint_enrollment_bundle_with_cert(
-    user_signing_key: &SigningKey,
+    user_signing_key: &IdentitySigningKey,
     node_id: &str,
     role: NodeRole,
     servers: Vec<String>,
@@ -301,7 +326,7 @@ pub fn mint_enrollment_bundle_with_cert(
         anyhow::bail!("at least one --server URL or --domain is required");
     }
 
-    let node_signing_key = SigningKey::generate(&mut OsRng);
+    let node_signing_key = IdentitySigningKey::generate();
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -312,7 +337,7 @@ pub fn mint_enrollment_bundle_with_cert(
         now_sec + expires_in_days * 86_400
     };
 
-    let pub_bytes = user_signing_key.verifying_key().to_bytes();
+    let pub_bytes = user_signing_key.public_key_bytes();
     let verified_cert = user_cert.filter(|c| c.user_pubkey.as_slice() == pub_bytes.as_slice());
 
     let mut grant = NodeGrant {
@@ -320,7 +345,7 @@ pub fn mint_enrollment_bundle_with_cert(
         user_pubkey: Vec::new(),
         node_id: node_id.trim().to_string(),
         role: role as i32,
-        node_pubkey: node_signing_key.verifying_key().to_bytes().to_vec(),
+        node_pubkey: node_signing_key.public_key_bytes(),
         issued_at_unix_sec: now_sec,
         expires_at_unix_sec,
         user_signature: Vec::new(),
@@ -370,31 +395,31 @@ pub fn write_client_config_from_bundle(
     Ok(path)
 }
 
-/// Encodes an `EnrollmentBundle` into its `sc1_<base64>` token string.
+/// Encodes an `EnrollmentBundle` into its `sc2_<base64>` (or legacy `sc1_<base64>`) token string.
 /// If `bundle.grant.role == CLIENT` and `include_user_root_key` is `Some`, appends `.rk_<base64_seed>`
 /// so the secondary workstation also receives `user_key.toml` upon initialization.
 pub fn encode_enrollment_bundle_token(
     bundle: &EnrollmentBundle,
-    include_user_root_key: Option<&SigningKey>,
+    include_user_root_key: Option<&IdentitySigningKey>,
 ) -> Result<String> {
     let base_token = bundle.encode().context("failed to encode enrollment bundle")?;
     if bundle.grant.role == NodeRole::Client as i32 {
         if let Some(user_sk) = include_user_root_key {
-            let rk_b64 = URL_SAFE_NO_PAD.encode(user_sk.to_bytes());
+            let rk_b64 = URL_SAFE_NO_PAD.encode(&*user_sk.seed_bytes());
             return Ok(format!("{base_token}{BUNDLE_ROOT_KEY_SUFFIX_SEP}{rk_b64}"));
         }
     }
     Ok(base_token)
 }
 
-/// Decodes an `sc1_<base64>` client bundle token, optionally extracting an embedded `.rk_<base64_seed>`
-/// user root signing key and verifying that it matches `bundle.grant.user_pubkey`.
+/// Decodes a `sc2_<base64>` or legacy `sc1_<base64>` client bundle token, optionally extracting an embedded
+/// `.rk_<base64_seed>` user root signing key and verifying that it matches `bundle.grant.user_pubkey`.
 pub fn decode_enrollment_bundle_token(
     token: &str,
-) -> Result<(EnrollmentBundle, Option<SigningKey>)> {
+) -> Result<(EnrollmentBundle, Option<IdentitySigningKey>)> {
     let trimmed = token
         .split_whitespace()
-        .find(|w| w.starts_with("sc1_"))
+        .find(|w| w.starts_with(BUNDLE_PREFIX_V2) || w.starts_with(BUNDLE_PREFIX))
         .unwrap_or(token.trim());
 
     let (base_token, rk_part) = match trimmed.split_once(BUNDLE_ROOT_KEY_SUFFIX_SEP) {
@@ -402,17 +427,21 @@ pub fn decode_enrollment_bundle_token(
         None => (trimmed, None),
     };
 
-    let bundle = EnrollmentBundle::decode(base_token).context("failed to decode sc1_ bundle")?;
+    let bundle = EnrollmentBundle::decode(base_token)
+        .context("failed to decode enrollment bundle (expected sc2_ or sc1_ token)")?;
 
     let root_key = if let Some(rk_b64) = rk_part {
-        let seed_vec = URL_SAFE_NO_PAD
-            .decode(rk_b64.trim())
-            .context("invalid base64 in embedded .rk_ root key suffix")?;
-        let seed: [u8; 32] = seed_vec
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("embedded .rk_ root key seed must decode to 32 bytes"))?;
-        let sk = SigningKey::from_bytes(&seed);
-        if sk.verifying_key().to_bytes().as_slice() != bundle.grant.user_pubkey.as_slice() {
+        let seed_vec = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(rk_b64.trim())
+                .context("invalid base64 in embedded .rk_ root key suffix")?,
+        );
+        let sk = IdentitySigningKey::from_seed_bytes(&seed_vec).map_err(|_| {
+            anyhow::anyhow!(
+                "embedded .rk_ root key seed must decode to a 49-byte v2 hybrid seed or 32-byte Ed25519 seed"
+            )
+        })?;
+        if sk.public_key_bytes().as_slice() != bundle.grant.user_pubkey.as_slice() {
             anyhow::bail!(
                 "embedded .rk_ root key does not match the bundle's NodeGrant user_pubkey"
             );
@@ -425,11 +454,11 @@ pub fn decode_enrollment_bundle_token(
     Ok((bundle, root_key))
 }
 
-/// Writes `client.toml` from a client `EnrollmentBundle` and, if an embedded user root `SigningKey`
+/// Writes `client.toml` from a client `EnrollmentBundle` and, if an embedded user root `IdentitySigningKey`
 /// is provided, also writes `user_key.toml`.
 pub fn write_client_config_and_optional_root_key(
     bundle: &EnrollmentBundle,
-    root_key: Option<&SigningKey>,
+    root_key: Option<&IdentitySigningKey>,
     config_path: Option<&Path>,
     key_path: Option<&Path>,
     force: bool,

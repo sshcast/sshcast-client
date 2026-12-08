@@ -4,20 +4,37 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ml_kem::kem::{Decapsulate, KeyExport};
+use ml_kem::{
+    Ciphertext as MlKemCiphertext, DecapsulationKey, EncapsulationKey, Key as MlKemKey, MlKem768,
+    Seed as MlKemSeed, B32 as MlKemB32,
+};
+use p384::elliptic_curve::sec1::ToSec1Point;
 use prost::Message;
 #[cfg(not(target_arch = "wasm32"))]
 use rand::rngs::OsRng;
 #[cfg(not(target_arch = "wasm32"))]
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use sshcast_proto::crypto::{sign_node_grant, verify_node_grant};
+use sha2::{Digest, Sha256, Sha512};
+use sshcast_proto::crypto::{
+    parse_pubkey_token, sign_node_grant, validate_public_key_bytes,
+    verify_node_grant, verify_signature_bytes, IdentitySigningKey, USER_PUBKEY_PREFIX_V1,
+    USER_PUBKEY_PREFIX_V2, V2_MASTER_SEED_LEN,
+};
 use sshcast_proto::v1::{NodeGrant, NodeRole, UserCert};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
+
+pub const PAIRING_KEM_HYBRID_P384_MLKEM768: u8 = 0x02;
+pub const V2_PAIR_EPH_SEED_LEN: usize = 64;
+pub const V2_PAIR_P384_PUB_LEN: usize = 97;
+pub const V2_PAIR_MLKEM768_EK_LEN: usize = 1184;
+pub const V2_PAIR_MLKEM768_CT_LEN: usize = 1088;
+pub const V2_PAIR_REQ_PUB_LEN: usize = 1 + V2_PAIR_P384_PUB_LEN + V2_PAIR_MLKEM768_EK_LEN; // 1282
+pub const V2_PAIR_APP_PUB_LEN: usize = 1 + V2_PAIR_P384_PUB_LEN + V2_PAIR_MLKEM768_CT_LEN; // 1186
 
 const DOMAIN_PAIR_SAS: &[u8] = b"sshcast-pair-sas-v1\x00";
 const DOMAIN_PAIR_SIG: &[u8] = b"sshcast-pair-sig-v1\x00";
@@ -25,35 +42,67 @@ const DOMAIN_PAIR_HANDOFF: &[u8] = b"sshcast-pair-handoff-v1\x00";
 const DOMAIN_PAIR_AAD: &[u8] = b"sshcast-pair-aad-v1\x00";
 const DOMAIN_RECOVERY_VAULT_AAD: &[u8] = b"sshcast-recovery-vault-v1\x00";
 
-const USER_PUBKEY_TOKEN_PREFIX: &str = "sc_pub_";
+const DOMAIN_PAIR_SAS_V2: &[u8] = b"sshcast-pair-sas-v2\x00";
+const DOMAIN_PAIR_SIG_V2: &[u8] = b"sshcast-pair-sig-v2\x00";
+const DOMAIN_PAIR_HANDOFF_V2: &[u8] = b"sshcast-pair-handoff-v2\x00";
+const DOMAIN_PAIR_AAD_V2: &[u8] = b"sshcast-pair-aad-v2\x00";
+const DOMAIN_RECOVERY_VAULT_AAD_V2: &[u8] = b"sshcast-recovery-vault-v2\x00";
+
 const AEAD_TAG_LEN: usize = 16;
 const AEAD_NONCE_LEN: usize = 12;
 const MAX_SCRYPT_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_VAULT_CIPHERTEXT_BYTES: usize = 4096;
 
-/// Parses a `sc_pub_<64 hex>` user public key token into its raw 32-byte Ed25519 public key.
-pub fn parse_user_pubkey_token(token: &str) -> Result<[u8; 32]> {
+/// Parses a `sc_pub2_<b64url>` or legacy `sc_pub_<64 hex>` user public key token into raw key bytes.
+pub fn parse_user_pubkey_token(token: &str) -> Result<Vec<u8>> {
     let trimmed = token.trim();
-    let hex_part = trimmed
-        .strip_prefix(USER_PUBKEY_TOKEN_PREFIX)
-        .ok_or_else(|| anyhow!("user pubkey token must start with '{USER_PUBKEY_TOKEN_PREFIX}'"))?;
-    let bytes = hex::decode(hex_part.trim()).context("invalid hex in sc_pub_ user pubkey token")?;
-    let key: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow!("sc_pub_ user pubkey token must decode to 32 bytes"))?;
-    Ok(key)
+    if !trimmed.starts_with(USER_PUBKEY_PREFIX_V2) && !trimmed.starts_with(USER_PUBKEY_PREFIX_V1) {
+        bail!(
+            "user pubkey token must start with '{USER_PUBKEY_PREFIX_V2}' or '{USER_PUBKEY_PREFIX_V1}'"
+        );
+    }
+    parse_pubkey_token(trimmed).map_err(|e| anyhow!("invalid user pubkey token: {e}"))
+}
+
+fn push_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) {
+    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    buf.extend_from_slice(data);
+}
+
+fn derive_p384_ephemeral_secret(domain: &[u8], seed: &[u8]) -> p384::SecretKey {
+    for ctr in 0u32.. {
+        let mut h = Sha512::new();
+        h.update(domain);
+        h.update(seed);
+        h.update(ctr.to_be_bytes());
+        let digest: Zeroizing<[u8; 64]> = Zeroizing::new(h.finalize().into());
+        if let Ok(sk) = p384::SecretKey::from_slice(&digest[..48]) {
+            return sk;
+        }
+    }
+    unreachable!("P-384 ephemeral rejection loop always succeeds")
 }
 
 /// Computes the 6-digit (`XXX-XXX`) Short Authentication String (SAS) displayed on both
-/// workstations so the user can verify the requester's ephemeral X25519 key out-of-band.
+/// workstations so the user can verify the requester's ephemeral key out-of-band.
 pub fn compute_pairing_sas_code(
-    existing_user_pubkey: &[u8; 32],
-    requester_eph_x25519_pub: &[u8; 32],
+    existing_user_pubkey: &[u8],
+    requester_eph_pub: &[u8],
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(DOMAIN_PAIR_SAS);
-    hasher.update(existing_user_pubkey);
-    hasher.update(requester_eph_x25519_pub);
+    if existing_user_pubkey.len() == 32 && requester_eph_pub.len() == 32 {
+        hasher.update(DOMAIN_PAIR_SAS);
+        hasher.update(existing_user_pubkey);
+        hasher.update(requester_eph_pub);
+    } else {
+        let mut buf = Vec::with_capacity(
+            DOMAIN_PAIR_SAS_V2.len() + 8 + existing_user_pubkey.len() + requester_eph_pub.len(),
+        );
+        buf.extend_from_slice(DOMAIN_PAIR_SAS_V2);
+        push_len_prefixed(&mut buf, existing_user_pubkey);
+        push_len_prefixed(&mut buf, requester_eph_pub);
+        hasher.update(&buf);
+    }
     let digest = hasher.finalize();
     let val = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
     let num = val % 1_000_000;
@@ -84,88 +133,153 @@ pub struct PairingHandoffEnvelope {
 #[derive(Debug, Clone)]
 pub struct VerifiedPairingHandoff {
     pub grant: NodeGrant,
-    pub user_signing_key: SigningKey,
-    pub node_signing_key: SigningKey,
+    pub user_signing_key: IdentitySigningKey,
+    pub node_signing_key: IdentitySigningKey,
     pub servers: Vec<String>,
     pub operator_url: Option<String>,
 }
 
-/// Ephemeral X25519 keypair and fresh node Ed25519 identity generated by the requesting workstation.
+#[derive(Debug)]
+enum RequesterEphemeralKey {
+    V1X25519 {
+        secret: Zeroizing<[u8; 32]>,
+        pub_bytes: [u8; 32],
+    },
+    V2HybridP384MlKem768 {
+        p384_sk: p384::SecretKey,
+        mlkem_dk: Box<DecapsulationKey<MlKem768>>,
+        pub_blob: Vec<u8>,
+    },
+}
+
+/// Ephemeral KEM keypair and fresh node identity generated by the requesting workstation.
 #[derive(Debug)]
 pub struct RequesterPairingKeys {
-    node_signing_key: SigningKey,
-    eph_secret: Zeroizing<[u8; 32]>,
-    eph_public_bytes: [u8; 32],
+    node_signing_key: IdentitySigningKey,
+    eph: RequesterEphemeralKey,
 }
 
 impl RequesterPairingKeys {
-    /// Constructs pairing keys from caller-supplied 32-byte Ed25519 node seed and X25519 secret.
-    pub fn from_seeds(node_seed: [u8; 32], eph_secret: [u8; 32]) -> Self {
-        let node_signing_key = SigningKey::from_bytes(&node_seed);
-        let eph_secret = Zeroizing::new(eph_secret);
-        let eph_public_bytes = x25519_public_from_secret(&eph_secret);
-        Self {
+    /// Constructs pairing keys from caller-supplied node seed (`48`/`49` bytes v2 or `32` bytes v1)
+    /// and ephemeral KEM seed (`64` bytes v2 P-384+ML-KEM-768 or `32` bytes v1 X25519).
+    pub fn from_seeds(node_seed: &[u8], eph_seed: &[u8]) -> Result<Self> {
+        let node_signing_key = if node_seed.len() == V2_MASTER_SEED_LEN {
+            let arr: &[u8; V2_MASTER_SEED_LEN] = node_seed
+                .try_into()
+                .map_err(|_| anyhow!("invalid 48-byte node seed"))?;
+            IdentitySigningKey::from_v2_master_seed(arr)
+        } else {
+            IdentitySigningKey::from_seed_bytes(node_seed)
+                .map_err(|e| anyhow!("invalid requester node_seed: {e}"))?
+        };
+
+        let eph = if eph_seed.len() == V2_PAIR_EPH_SEED_LEN {
+            let p384_sk = derive_p384_ephemeral_secret(b"sshcast-pair-v2-p384-eph\x00", eph_seed);
+
+            let mut h_d = Sha512::new();
+            h_d.update(b"sshcast-pair-v2-mlkem-d\x00");
+            h_d.update(eph_seed);
+            let dig_d: Zeroizing<[u8; 64]> = Zeroizing::new(h_d.finalize().into());
+
+            let mut h_z = Sha512::new();
+            h_z.update(b"sshcast-pair-v2-mlkem-z\x00");
+            h_z.update(eph_seed);
+            let dig_z: Zeroizing<[u8; 64]> = Zeroizing::new(h_z.finalize().into());
+
+            let mut mlkem_seed = Zeroizing::new(MlKemSeed::default());
+            mlkem_seed[..32].copy_from_slice(&dig_d[..32]);
+            mlkem_seed[32..].copy_from_slice(&dig_z[..32]);
+            let mlkem_dk = Box::new(DecapsulationKey::<MlKem768>::from_seed(*mlkem_seed));
+
+            let p384_point = p384_sk.public_key().to_sec1_point(false);
+            let ek_bytes = mlkem_dk.encapsulation_key().to_bytes();
+            let mut pub_blob = Vec::with_capacity(V2_PAIR_REQ_PUB_LEN);
+            pub_blob.push(PAIRING_KEM_HYBRID_P384_MLKEM768);
+            pub_blob.extend_from_slice(p384_point.as_bytes());
+            pub_blob.extend_from_slice(ek_bytes.as_slice());
+
+            RequesterEphemeralKey::V2HybridP384MlKem768 {
+                p384_sk,
+                mlkem_dk,
+                pub_blob,
+            }
+        } else if eph_seed.len() == 32 {
+            let mut secret = Zeroizing::new([0u8; 32]);
+            secret.copy_from_slice(eph_seed);
+            let pub_bytes = x25519_public_from_secret(&secret);
+            RequesterEphemeralKey::V1X25519 { secret, pub_bytes }
+        } else {
+            bail!(
+                "invalid pairing eph_seed length {} (expected {} bytes for v2 P-384+ML-KEM-768 or 32 bytes for legacy X25519)",
+                eph_seed.len(),
+                V2_PAIR_EPH_SEED_LEN
+            );
+        };
+
+        Ok(Self {
             node_signing_key,
-            eph_secret,
-            eph_public_bytes,
-        }
+            eph,
+        })
     }
 
-    /// Generates a fresh Ed25519 node signing key and an ephemeral X25519 pairing keypair.
+    /// Generates a fresh v2 hybrid P-384 + ML-DSA-65 node signing key and v2 hybrid P-384 + ML-KEM-768 pairing keypair.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn generate() -> Result<Self> {
-        let mut node_seed = Zeroizing::new([0u8; 32]);
+        let mut node_seed = Zeroizing::new([0u8; V2_MASTER_SEED_LEN]);
         OsRng.fill_bytes(&mut *node_seed);
-        let mut eph_secret = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(&mut *eph_secret);
-        Ok(Self::from_seeds(*node_seed, *eph_secret))
+        let mut eph_seed = Zeroizing::new([0u8; V2_PAIR_EPH_SEED_LEN]);
+        OsRng.fill_bytes(&mut *eph_seed);
+        Self::from_seeds(&*node_seed, &*eph_seed)
     }
 
     /// Returns the newly generated workstation node signing key.
-    pub fn node_signing_key(&self) -> &SigningKey {
+    pub fn node_signing_key(&self) -> &IdentitySigningKey {
         &self.node_signing_key
     }
 
-    /// Returns the raw 32-byte ephemeral X25519 public key.
-    pub fn eph_public_bytes(&self) -> &[u8; 32] {
-        &self.eph_public_bytes
+    /// Returns the serialized ephemeral pairing public key bytes (`1282`B v2 or `32`B v1).
+    pub fn eph_public_bytes(&self) -> &[u8] {
+        match &self.eph {
+            RequesterEphemeralKey::V1X25519 { pub_bytes, .. } => pub_bytes.as_slice(),
+            RequesterEphemeralKey::V2HybridP384MlKem768 { pub_blob, .. } => pub_blob.as_slice(),
+        }
     }
 
-    /// Returns the standard base64-encoded 32-byte Ed25519 node public key.
+    /// Returns the standard base64-encoded node public key (`2050`B v2 or `32`B v1).
     pub fn node_pubkey_b64(&self) -> String {
-        STANDARD.encode(self.node_signing_key.verifying_key().to_bytes())
+        STANDARD.encode(self.node_signing_key.public_key_bytes())
     }
 
-    /// Returns the standard base64-encoded 32-byte ephemeral X25519 public key.
+    /// Returns the standard base64-encoded ephemeral KEM public key blob.
     pub fn eph_x25519_pub_b64(&self) -> String {
-        STANDARD.encode(self.eph_public_bytes)
+        STANDARD.encode(self.eph_public_bytes())
     }
 
     /// Computes the 6-digit (`XXX-XXX`) SAS verification code for this pairing session.
-    pub fn sas_code(&self, existing_user_pubkey: &[u8; 32]) -> String {
-        compute_pairing_sas_code(existing_user_pubkey, &self.eph_public_bytes)
+    pub fn sas_code(&self, existing_user_pubkey: &[u8]) -> String {
+        compute_pairing_sas_code(existing_user_pubkey, self.eph_public_bytes())
     }
 
-    /// Verifies the approver's Ed25519 transcript signature, derives the X25519+HKDF key,
+    /// Verifies the approver's transcript signature, derives the hybrid P-384 + ML-KEM-768 (or legacy X25519) key,
     /// decrypts the pairing handoff envelope, and validates the inner root key and `NodeGrant`
     /// using the supplied `now_unix_sec`.
     pub fn decrypt_and_verify_handoff_at(
         self,
         pairing_id: &str,
-        existing_user_pubkey: &[u8; 32],
+        existing_user_pubkey: &[u8],
         envelope: &PairingHandoffEnvelope,
         now_unix_sec: u64,
     ) -> Result<VerifiedPairingHandoff> {
         if pairing_id.is_empty() {
             bail!("pairing_id cannot be empty");
         }
+        validate_public_key_bytes(existing_user_pubkey)
+            .map_err(|e| anyhow!("invalid existing_user_pubkey: {e}"))?;
 
-        let eph_pub_a: [u8; 32] = decode_base64_fixed(
-            &envelope.approver_eph_x25519_pub_b64,
-            "approver_eph_x25519_pub_b64",
-        )?;
-        let approver_sig_bytes: [u8; 64] =
-            decode_base64_fixed(&envelope.approver_signature_b64, "approver_signature_b64")?;
+        let app_eph = decode_base64_flexible(&envelope.approver_eph_x25519_pub_b64)
+            .context("invalid base64 in approver_eph_x25519_pub_b64")?;
+        let approver_sig_bytes = decode_base64_flexible(&envelope.approver_signature_b64)
+            .context("invalid base64 in approver_signature_b64")?;
         let nonce_bytes: [u8; AEAD_NONCE_LEN] =
             decode_base64_fixed(&envelope.handoff_nonce_b64, "handoff_nonce_b64")?;
         let ciphertext = decode_base64_flexible(&envelope.encrypted_handoff_b64)
@@ -174,34 +288,85 @@ impl RequesterPairingKeys {
             bail!("encrypted_handoff_b64 is shorter than ChaCha20-Poly1305 tag");
         }
 
-        let user_vk = VerifyingKey::from_bytes(existing_user_pubkey)
-            .context("invalid existing_user_pubkey Ed25519 key")?;
-        let approver_sig = Signature::from_bytes(&approver_sig_bytes);
-        let sig_msg = pairing_signature_message(
-            pairing_id,
-            &eph_pub_a,
-            &self.eph_public_bytes,
-            &nonce_bytes,
-            &ciphertext,
-        );
-        user_vk
-            .verify(&sig_msg, &approver_sig)
-            .context("approver Ed25519 signature verification failed on pairing handoff")?;
+        let req_eph = self.eph_public_bytes();
+        let sig_msg = if existing_user_pubkey.len() == 32 && app_eph.len() == 32 && req_eph.len() == 32
+        {
+            pairing_signature_message_v1(pairing_id, &app_eph, req_eph, &nonce_bytes, &ciphertext)
+        } else {
+            pairing_signature_message_v2(pairing_id, &app_eph, req_eph, &nonce_bytes, &ciphertext)
+        };
+        verify_signature_bytes(existing_user_pubkey, &sig_msg, &approver_sig_bytes)
+            .map_err(|e| anyhow!("approver signature verification failed on pairing handoff: {e}"))?;
 
-        let aead_key = derive_pairing_aead_key(
-            &self.eph_secret,
-            &eph_pub_a,
-            existing_user_pubkey,
-            pairing_id,
-            &eph_pub_a,
-            &self.eph_public_bytes,
-        )?;
-        let aad = pairing_aad(
-            pairing_id,
-            existing_user_pubkey,
-            &eph_pub_a,
-            &self.eph_public_bytes,
-        );
+        let (aead_key, aad) = match &self.eph {
+            RequesterEphemeralKey::V2HybridP384MlKem768 {
+                p384_sk,
+                mlkem_dk,
+                pub_blob,
+            } => {
+                if app_eph.len() != V2_PAIR_APP_PUB_LEN
+                    || app_eph[0] != PAIRING_KEM_HYBRID_P384_MLKEM768
+                {
+                    bail!(
+                        "invalid v2 approver_eph_x25519_pub_b64 (expected {V2_PAIR_APP_PUB_LEN} bytes with tag 0x02)"
+                    );
+                }
+                let p384_slice = &app_eph[1..1 + V2_PAIR_P384_PUB_LEN];
+                if p384_slice[0] != 0x04 {
+                    bail!("approver P-384 ephemeral key must be uncompressed SEC1");
+                }
+                let peer_p384_pub = p384::PublicKey::from_sec1_bytes(p384_slice)
+                    .map_err(|_| anyhow!("invalid approver P-384 ephemeral public key"))?;
+                let ct = MlKemCiphertext::<MlKem768>::try_from(
+                    &app_eph[1 + V2_PAIR_P384_PUB_LEN..],
+                )
+                .map_err(|_| anyhow!("invalid ML-KEM-768 ciphertext length"))?;
+
+                let ss_mlkem = Zeroizing::new(mlkem_dk.decapsulate(&ct));
+                let shared_ecdh =
+                    p384::ecdh::diffie_hellman(p384_sk.to_nonzero_scalar(), peer_p384_pub.as_affine());
+                let mut ikm = Zeroizing::new([0u8; 32 + 48]);
+                ikm[..32].copy_from_slice(ss_mlkem.as_slice());
+                ikm[32..].copy_from_slice(shared_ecdh.raw_secret_bytes().as_slice());
+
+                let key = derive_pairing_aead_key_v2(
+                    &*ikm,
+                    existing_user_pubkey,
+                    pairing_id,
+                    &app_eph,
+                    pub_blob,
+                );
+                let aad = pairing_aad_v2(pairing_id, existing_user_pubkey, &app_eph, pub_blob);
+                (key, aad)
+            }
+            RequesterEphemeralKey::V1X25519 { secret, pub_bytes } => {
+                let eph_pub_a: [u8; 32] = app_eph.as_slice().try_into().map_err(|_| {
+                    anyhow!("invalid legacy approver_eph_x25519_pub_b64 (expected 32 bytes)")
+                })?;
+                let shared = x25519_diffie_hellman(secret, &eph_pub_a)?;
+                if existing_user_pubkey.len() == 32 {
+                    let key = derive_pairing_aead_key_v1(
+                        &*shared,
+                        existing_user_pubkey,
+                        pairing_id,
+                        &eph_pub_a,
+                        pub_bytes,
+                    );
+                    let aad = pairing_aad_v1(pairing_id, existing_user_pubkey, &eph_pub_a, pub_bytes);
+                    (key, aad)
+                } else {
+                    let key = derive_pairing_aead_key_v2(
+                        &*shared,
+                        existing_user_pubkey,
+                        pairing_id,
+                        &eph_pub_a,
+                        pub_bytes,
+                    );
+                    let aad = pairing_aad_v2(pairing_id, existing_user_pubkey, &eph_pub_a, pub_bytes);
+                    (key, aad)
+                }
+            }
+        };
 
         let mut buf = Zeroizing::new(ciphertext);
         let plaintext = chacha20_poly1305_open_in_place(
@@ -216,16 +381,16 @@ impl RequesterPairingKeys {
             serde_json::from_slice(plaintext).context("failed to parse PairingHandoffPayload")?;
         buf.zeroize();
 
-        if payload.version != 1 {
+        if payload.version != 1 && payload.version != 2 {
             payload.user_privkey_seed_b64.zeroize();
             bail!("unsupported PairingHandoffPayload version {}", payload.version);
         }
 
-        let user_seed = decode_seed_32(&payload.user_privkey_seed_b64, "user_privkey_seed_b64");
+        let user_signing_key =
+            decode_identity_signing_key(&payload.user_privkey_seed_b64, "user_privkey_seed_b64");
         payload.user_privkey_seed_b64.zeroize();
-        let user_seed = user_seed?;
-        let user_signing_key = SigningKey::from_bytes(&user_seed);
-        if user_signing_key.verifying_key().to_bytes() != *existing_user_pubkey {
+        let user_signing_key = user_signing_key?;
+        if user_signing_key.public_key_bytes().as_slice() != existing_user_pubkey {
             bail!("decrypted user_privkey_seed_b64 does not match existing_user_pubkey");
         }
 
@@ -241,10 +406,10 @@ impl RequesterPairingKeys {
         if grant.role != NodeRole::Client as i32 {
             bail!("pairing handoff NodeGrant role must be CLIENT (got {})", grant.role);
         }
-        if grant.user_pubkey.as_slice() != existing_user_pubkey.as_slice() {
+        if grant.user_pubkey.as_slice() != existing_user_pubkey {
             bail!("pairing handoff NodeGrant user_pubkey does not match existing_user_pubkey");
         }
-        let expected_node_pub = self.node_signing_key.verifying_key().to_bytes();
+        let expected_node_pub = self.node_signing_key.public_key_bytes();
         if grant.node_pubkey.as_slice() != expected_node_pub.as_slice() {
             bail!("pairing handoff NodeGrant node_pubkey does not match requester node key");
         }
@@ -258,13 +423,13 @@ impl RequesterPairingKeys {
         })
     }
 
-    /// Verifies the approver's Ed25519 transcript signature, derives the X25519+HKDF key,
+    /// Verifies the approver's transcript signature, derives the hybrid/X25519 key,
     /// decrypts the pairing handoff envelope, and validates the inner root key and `NodeGrant`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn decrypt_and_verify_handoff(
         self,
         pairing_id: &str,
-        existing_user_pubkey: &[u8; 32],
+        existing_user_pubkey: &[u8],
         envelope: &PairingHandoffEnvelope,
     ) -> Result<VerifiedPairingHandoff> {
         let now_sec = SystemTime::now()
@@ -280,16 +445,16 @@ impl RequesterPairingKeys {
 /// using caller-provided `now_unix_sec` and entropy.
 #[allow(clippy::too_many_arguments)]
 pub fn create_encrypted_pairing_handoff_with_entropy(
-    user_sk: &SigningKey,
+    user_sk: &IdentitySigningKey,
     user_cert: Option<UserCert>,
     pairing_id: &str,
     requester_node_name: &str,
-    requester_node_pubkey: &[u8; 32],
-    requester_eph_x25519_pub: &[u8; 32],
+    requester_node_pubkey: &[u8],
+    requester_eph_pub: &[u8],
     servers: Vec<String>,
     operator_url: Option<String>,
     now_unix_sec: u64,
-    approver_eph_secret: [u8; 32],
+    approver_eph_seed: &[u8],
     nonce_bytes: [u8; AEAD_NONCE_LEN],
 ) -> Result<PairingHandoffEnvelope> {
     if pairing_id.is_empty() {
@@ -299,10 +464,10 @@ pub fn create_encrypted_pairing_handoff_with_entropy(
     if node_id.is_empty() {
         bail!("requester_node_name cannot be empty");
     }
-    VerifyingKey::from_bytes(requester_node_pubkey)
-        .context("invalid requester_node_pubkey Ed25519 key")?;
+    validate_public_key_bytes(requester_node_pubkey)
+        .map_err(|e| anyhow!("invalid requester_node_pubkey: {e}"))?;
 
-    let user_pubkey = user_sk.verifying_key().to_bytes();
+    let user_pubkey = user_sk.public_key_bytes();
     let verified_cert = user_cert.filter(|c| c.user_pubkey.as_slice() == user_pubkey.as_slice());
 
     let mut grant = NodeGrant {
@@ -323,9 +488,106 @@ pub fn create_encrypted_pairing_handoff_with_entropy(
         .encode(&mut grant_bytes)
         .expect("prost encode cannot fail on Vec");
 
-    let user_seed = Zeroizing::new(user_sk.to_bytes());
+    let (app_eph, aead_key, aad, payload_version) =
+        if requester_eph_pub.len() == V2_PAIR_REQ_PUB_LEN
+            && requester_eph_pub[0] == PAIRING_KEM_HYBRID_P384_MLKEM768
+        {
+            if approver_eph_seed.len() != V2_PAIR_EPH_SEED_LEN {
+                bail!(
+                    "expected {V2_PAIR_EPH_SEED_LEN}-byte approver_eph_seed for v2 pairing, got {}",
+                    approver_eph_seed.len()
+                );
+            }
+            let p384_slice = &requester_eph_pub[1..1 + V2_PAIR_P384_PUB_LEN];
+            if p384_slice[0] != 0x04 {
+                bail!("requester P-384 ephemeral key must be uncompressed SEC1");
+            }
+            let peer_p384_pub = p384::PublicKey::from_sec1_bytes(p384_slice)
+                .map_err(|_| anyhow!("invalid requester P-384 ephemeral public key"))?;
+            let ek_key = MlKemKey::<EncapsulationKey<MlKem768>>::try_from(
+                &requester_eph_pub[1 + V2_PAIR_P384_PUB_LEN..],
+            )
+            .map_err(|_| anyhow!("invalid ML-KEM-768 encapsulation key length"))?;
+            let mlkem_ek = EncapsulationKey::<MlKem768>::new(&ek_key)
+                .map_err(|_| anyhow!("invalid ML-KEM-768 encapsulation key"))?;
+
+            let app_p384_sk =
+                derive_p384_ephemeral_secret(b"sshcast-pair-v2-p384-app\x00", approver_eph_seed);
+
+            let mut h_m = Sha512::new();
+            h_m.update(b"sshcast-pair-v2-mlkem-m\x00");
+            h_m.update(approver_eph_seed);
+            let dig_m: Zeroizing<[u8; 64]> = Zeroizing::new(h_m.finalize().into());
+            let mut m = Zeroizing::new(MlKemB32::default());
+            m.copy_from_slice(&dig_m[..32]);
+
+            let (ct, ss_mlkem) = mlkem_ek.encapsulate_deterministic(&m);
+            let ss_mlkem = Zeroizing::new(ss_mlkem);
+            let shared_ecdh =
+                p384::ecdh::diffie_hellman(app_p384_sk.to_nonzero_scalar(), peer_p384_pub.as_affine());
+
+            let app_p384_point = app_p384_sk.public_key().to_sec1_point(false);
+            let mut app_eph = Vec::with_capacity(V2_PAIR_APP_PUB_LEN);
+            app_eph.push(PAIRING_KEM_HYBRID_P384_MLKEM768);
+            app_eph.extend_from_slice(app_p384_point.as_bytes());
+            app_eph.extend_from_slice(ct.as_slice());
+
+            let mut ikm = Zeroizing::new([0u8; 32 + 48]);
+            ikm[..32].copy_from_slice(ss_mlkem.as_slice());
+            ikm[32..].copy_from_slice(shared_ecdh.raw_secret_bytes().as_slice());
+
+            let key = derive_pairing_aead_key_v2(
+                &*ikm,
+                &user_pubkey,
+                pairing_id,
+                &app_eph,
+                requester_eph_pub,
+            );
+            let aad = pairing_aad_v2(pairing_id, &user_pubkey, &app_eph, requester_eph_pub);
+            (app_eph, key, aad, 2u32)
+        } else if requester_eph_pub.len() == 32 {
+            if approver_eph_seed.len() != 32 {
+                bail!(
+                    "expected 32-byte approver_eph_seed for legacy X25519 pairing, got {}",
+                    approver_eph_seed.len()
+                );
+            }
+            let mut eph_secret = Zeroizing::new([0u8; 32]);
+            eph_secret.copy_from_slice(approver_eph_seed);
+            let app_eph_arr = x25519_public_from_secret(&eph_secret);
+            let req_eph_arr: [u8; 32] = requester_eph_pub.try_into().unwrap();
+            let shared = x25519_diffie_hellman(&eph_secret, &req_eph_arr)?;
+            if user_pubkey.len() == 32 {
+                let key = derive_pairing_aead_key_v1(
+                    &*shared,
+                    &user_pubkey,
+                    pairing_id,
+                    &app_eph_arr,
+                    requester_eph_pub,
+                );
+                let aad = pairing_aad_v1(pairing_id, &user_pubkey, &app_eph_arr, requester_eph_pub);
+                (app_eph_arr.to_vec(), key, aad, 1u32)
+            } else {
+                let key = derive_pairing_aead_key_v2(
+                    &*shared,
+                    &user_pubkey,
+                    pairing_id,
+                    &app_eph_arr,
+                    requester_eph_pub,
+                );
+                let aad = pairing_aad_v2(pairing_id, &user_pubkey, &app_eph_arr, requester_eph_pub);
+                (app_eph_arr.to_vec(), key, aad, 2u32)
+            }
+        } else {
+            bail!(
+                "invalid requester_eph_pub length {} (expected {V2_PAIR_REQ_PUB_LEN} bytes v2 or 32 bytes legacy X25519)",
+                requester_eph_pub.len()
+            );
+        };
+
+    let user_seed = user_sk.seed_bytes();
     let mut payload = PairingHandoffPayload {
-        version: 1,
+        version: payload_version,
         grant_proto_b64: URL_SAFE_NO_PAD.encode(&grant_bytes),
         user_privkey_seed_b64: URL_SAFE_NO_PAD.encode(&*user_seed),
         servers,
@@ -338,42 +600,34 @@ pub fn create_encrypted_pairing_handoff_with_entropy(
     payload.user_privkey_seed_b64.zeroize();
     drop(payload);
 
-    let eph_secret = Zeroizing::new(approver_eph_secret);
-    let eph_pub_a = x25519_public_from_secret(&eph_secret);
-
-    let aead_key = derive_pairing_aead_key(
-        &eph_secret,
-        requester_eph_x25519_pub,
-        &user_pubkey,
-        pairing_id,
-        &eph_pub_a,
-        requester_eph_x25519_pub,
-    )?;
-    let aad = pairing_aad(
-        pairing_id,
-        &user_pubkey,
-        &eph_pub_a,
-        requester_eph_x25519_pub,
-    );
-
     let mut seal_buf = Zeroizing::new(Vec::with_capacity(payload_bytes.len() + AEAD_TAG_LEN));
     seal_buf.extend_from_slice(&payload_bytes);
     payload_bytes.zeroize();
 
     chacha20_poly1305_seal_in_place(&aead_key, &nonce_bytes, aad.as_slice(), &mut seal_buf);
 
-    let sig_msg = pairing_signature_message(
-        pairing_id,
-        &eph_pub_a,
-        requester_eph_x25519_pub,
-        &nonce_bytes,
-        &seal_buf,
-    );
+    let sig_msg = if user_pubkey.len() == 32 && app_eph.len() == 32 && requester_eph_pub.len() == 32 {
+        pairing_signature_message_v1(
+            pairing_id,
+            &app_eph,
+            requester_eph_pub,
+            &nonce_bytes,
+            &seal_buf,
+        )
+    } else {
+        pairing_signature_message_v2(
+            pairing_id,
+            &app_eph,
+            requester_eph_pub,
+            &nonce_bytes,
+            &seal_buf,
+        )
+    };
     let approver_sig = user_sk.sign(&sig_msg);
 
     Ok(PairingHandoffEnvelope {
-        approver_eph_x25519_pub_b64: STANDARD.encode(eph_pub_a),
-        approver_signature_b64: STANDARD.encode(approver_sig.to_bytes()),
+        approver_eph_x25519_pub_b64: STANDARD.encode(&app_eph),
+        approver_signature_b64: STANDARD.encode(&approver_sig),
         handoff_nonce_b64: STANDARD.encode(nonce_bytes),
         encrypted_handoff_b64: STANDARD.encode(&*seal_buf),
     })
@@ -384,12 +638,12 @@ pub fn create_encrypted_pairing_handoff_with_entropy(
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 pub fn create_encrypted_pairing_handoff(
-    user_sk: &SigningKey,
+    user_sk: &IdentitySigningKey,
     user_cert: Option<UserCert>,
     pairing_id: &str,
     requester_node_name: &str,
-    requester_node_pubkey: &[u8; 32],
-    requester_eph_x25519_pub: &[u8; 32],
+    requester_node_pubkey: &[u8],
+    requester_eph_pub: &[u8],
     servers: Vec<String>,
     operator_url: Option<String>,
 ) -> Result<PairingHandoffEnvelope> {
@@ -397,8 +651,13 @@ pub fn create_encrypted_pairing_handoff(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut eph_secret = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(&mut *eph_secret);
+    let eph_len = if requester_eph_pub.len() == V2_PAIR_REQ_PUB_LEN {
+        V2_PAIR_EPH_SEED_LEN
+    } else {
+        32
+    };
+    let mut eph_seed = Zeroizing::new(vec![0u8; eph_len]);
+    OsRng.fill_bytes(&mut eph_seed);
     let mut nonce_bytes = [0u8; AEAD_NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
     create_encrypted_pairing_handoff_with_entropy(
@@ -407,44 +666,54 @@ pub fn create_encrypted_pairing_handoff(
         pairing_id,
         requester_node_name,
         requester_node_pubkey,
-        requester_eph_x25519_pub,
+        requester_eph_pub,
         servers,
         operator_url,
         now_sec,
-        *eph_secret,
+        &eph_seed,
         nonce_bytes,
     )
 }
 
-fn derive_pairing_aead_key(
-    eph_secret: &[u8; 32],
-    peer_eph_pub: &[u8; 32],
-    existing_user_pubkey: &[u8; 32],
+fn derive_pairing_aead_key_v1(
+    shared_secret: &[u8],
+    existing_user_pubkey: &[u8],
     pairing_id: &str,
-    eph_pub_a: &[u8; 32],
-    eph_pub_b: &[u8; 32],
-) -> Result<Zeroizing<[u8; 32]>> {
-    let shared = x25519_diffie_hellman(eph_secret, peer_eph_pub)?;
-    let prk = hkdf_sha256_extract(existing_user_pubkey, &*shared);
-    let info = [
-        DOMAIN_PAIR_HANDOFF,
-        pairing_id.as_bytes(),
-        eph_pub_a.as_slice(),
-        eph_pub_b.as_slice(),
-    ];
-    Ok(hkdf_sha256_expand_32(&prk, &info))
+    eph_pub_a: &[u8],
+    eph_pub_b: &[u8],
+) -> Zeroizing<[u8; 32]> {
+    let prk = hkdf_sha256_extract(existing_user_pubkey, shared_secret);
+    let info = [DOMAIN_PAIR_HANDOFF, pairing_id.as_bytes(), eph_pub_a, eph_pub_b];
+    hkdf_sha256_expand_32(&prk, &info)
 }
 
-fn pairing_signature_message(
+fn derive_pairing_aead_key_v2(
+    ikm: &[u8],
+    existing_user_pubkey: &[u8],
     pairing_id: &str,
-    eph_pub_a: &[u8; 32],
-    eph_pub_b: &[u8; 32],
+    app_eph: &[u8],
+    req_eph: &[u8],
+) -> Zeroizing<[u8; 32]> {
+    let prk = hkdf_sha256_extract(existing_user_pubkey, ikm);
+    let mut info =
+        Vec::with_capacity(DOMAIN_PAIR_HANDOFF_V2.len() + 12 + pairing_id.len() + app_eph.len() + req_eph.len());
+    info.extend_from_slice(DOMAIN_PAIR_HANDOFF_V2);
+    push_len_prefixed(&mut info, pairing_id.as_bytes());
+    push_len_prefixed(&mut info, app_eph);
+    push_len_prefixed(&mut info, req_eph);
+    hkdf_sha256_expand_32(&prk, &[&info])
+}
+
+fn pairing_signature_message_v1(
+    pairing_id: &str,
+    eph_pub_a: &[u8],
+    eph_pub_b: &[u8],
     nonce: &[u8; AEAD_NONCE_LEN],
     ciphertext: &[u8],
 ) -> Vec<u8> {
     let ct_hash = Sha256::digest(ciphertext);
     let mut msg = Vec::with_capacity(
-        DOMAIN_PAIR_SIG.len() + pairing_id.len() + 32 + 32 + AEAD_NONCE_LEN + 32,
+        DOMAIN_PAIR_SIG.len() + pairing_id.len() + eph_pub_a.len() + eph_pub_b.len() + AEAD_NONCE_LEN + 32,
     );
     msg.extend_from_slice(DOMAIN_PAIR_SIG);
     msg.extend_from_slice(pairing_id.as_bytes());
@@ -455,18 +724,62 @@ fn pairing_signature_message(
     msg
 }
 
-fn pairing_aad(
+fn pairing_signature_message_v2(
     pairing_id: &str,
-    existing_user_pubkey: &[u8; 32],
-    eph_pub_a: &[u8; 32],
-    eph_pub_b: &[u8; 32],
+    app_eph: &[u8],
+    req_eph: &[u8],
+    nonce: &[u8; AEAD_NONCE_LEN],
+    ciphertext: &[u8],
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(DOMAIN_PAIR_AAD.len() + pairing_id.len() + 32 + 32 + 32);
+    let ct_hash = Sha256::digest(ciphertext);
+    let mut msg = Vec::with_capacity(
+        DOMAIN_PAIR_SIG_V2.len() + 12 + pairing_id.len() + app_eph.len() + req_eph.len() + AEAD_NONCE_LEN + 32,
+    );
+    msg.extend_from_slice(DOMAIN_PAIR_SIG_V2);
+    push_len_prefixed(&mut msg, pairing_id.as_bytes());
+    push_len_prefixed(&mut msg, app_eph);
+    push_len_prefixed(&mut msg, req_eph);
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(&ct_hash);
+    msg
+}
+
+fn pairing_aad_v1(
+    pairing_id: &str,
+    existing_user_pubkey: &[u8],
+    eph_pub_a: &[u8],
+    eph_pub_b: &[u8],
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        DOMAIN_PAIR_AAD.len() + pairing_id.len() + existing_user_pubkey.len() + eph_pub_a.len() + eph_pub_b.len(),
+    );
     aad.extend_from_slice(DOMAIN_PAIR_AAD);
     aad.extend_from_slice(pairing_id.as_bytes());
     aad.extend_from_slice(existing_user_pubkey);
     aad.extend_from_slice(eph_pub_a);
     aad.extend_from_slice(eph_pub_b);
+    aad
+}
+
+fn pairing_aad_v2(
+    pairing_id: &str,
+    existing_user_pubkey: &[u8],
+    app_eph: &[u8],
+    req_eph: &[u8],
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        DOMAIN_PAIR_AAD_V2.len()
+            + 16
+            + pairing_id.len()
+            + existing_user_pubkey.len()
+            + app_eph.len()
+            + req_eph.len(),
+    );
+    aad.extend_from_slice(DOMAIN_PAIR_AAD_V2);
+    push_len_prefixed(&mut aad, pairing_id.as_bytes());
+    push_len_prefixed(&mut aad, existing_user_pubkey);
+    push_len_prefixed(&mut aad, app_eph);
+    push_len_prefixed(&mut aad, req_eph);
     aad
 }
 
@@ -698,8 +1011,9 @@ pub fn derive_recovery_vault_key(
 }
 
 /// Encrypts `user_sk` using a pre-derived 32-byte `scrypt` key, `salt`, and `nonce_bytes`.
+/// Emits Recovery Vault version 2 for v2 hybrid keys and version 1 for legacy Ed25519 keys.
 pub fn encrypt_recovery_vault_with_derived_key(
-    user_sk: &SigningKey,
+    user_sk: &IdentitySigningKey,
     derived_key: &[u8; 32],
     params: ScryptParams,
     salt: [u8; 16],
@@ -707,18 +1021,21 @@ pub fn encrypt_recovery_vault_with_derived_key(
 ) -> Result<RecoveryVaultBlob> {
     validate_scrypt_params(params).map_err(|e| anyhow!(e))?;
 
-    let user_pubkey = user_sk.verifying_key().to_bytes();
-    let aad = recovery_vault_aad(&user_pubkey, params, &salt);
+    let user_pubkey = user_sk.public_key_bytes();
+    let (version, aad) = if user_sk.is_legacy_ed25519() {
+        (1u32, recovery_vault_aad_v1(&user_pubkey, params, &salt))
+    } else {
+        (2u32, recovery_vault_aad_v2(&user_pubkey, params, &salt))
+    };
 
-    let mut seed = Zeroizing::new(user_sk.to_bytes());
-    let mut buf = Zeroizing::new(Vec::with_capacity(32 + AEAD_TAG_LEN));
+    let seed = user_sk.seed_bytes();
+    let mut buf = Zeroizing::new(Vec::with_capacity(seed.len() + AEAD_TAG_LEN));
     buf.extend_from_slice(&*seed);
-    seed.zeroize();
 
     chacha20_poly1305_seal_in_place(derived_key, &nonce_bytes, aad.as_slice(), &mut buf);
 
     Ok(RecoveryVaultBlob {
-        version: 1,
+        version,
         kdf_alg: "scrypt".to_string(),
         kdf_params: params,
         salt_b64: STANDARD.encode(salt),
@@ -729,7 +1046,7 @@ pub fn encrypt_recovery_vault_with_derived_key(
 
 /// Encrypts `user_sk` under `passphrase` using caller-provided `salt` and `nonce_bytes`.
 pub fn encrypt_recovery_vault_with_entropy(
-    user_sk: &SigningKey,
+    user_sk: &IdentitySigningKey,
     passphrase: &str,
     params: ScryptParams,
     salt: [u8; 16],
@@ -745,7 +1062,7 @@ pub fn encrypt_recovery_vault_with_entropy(
 /// Encrypts `user_sk` under `passphrase` using RFC 7914 `scrypt` and ChaCha20-Poly1305.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn encrypt_recovery_vault(
-    user_sk: &SigningKey,
+    user_sk: &IdentitySigningKey,
     passphrase: &str,
     params: ScryptParams,
 ) -> Result<RecoveryVaultBlob> {
@@ -771,7 +1088,7 @@ struct ParsedRecoveryVault {
 fn parse_and_validate_vault(
     vault: &RecoveryVaultBlob,
 ) -> std::result::Result<ParsedRecoveryVault, VaultDecryptError> {
-    if vault.version != 1 {
+    if vault.version != 1 && vault.version != 2 {
         return Err(VaultDecryptError::InvalidFormat(format!(
             "unsupported vault version {}",
             vault.version
@@ -817,10 +1134,14 @@ fn parse_and_validate_vault(
 fn open_recovery_vault_with_parsed(
     vault: &RecoveryVaultBlob,
     parsed: ParsedRecoveryVault,
-    expected_user_pubkey: &[u8; 32],
+    expected_user_pubkey: &[u8],
     derived_key: &[u8; 32],
-) -> std::result::Result<SigningKey, VaultDecryptError> {
-    let aad = recovery_vault_aad(expected_user_pubkey, vault.kdf_params, &parsed.salt);
+) -> std::result::Result<IdentitySigningKey, VaultDecryptError> {
+    let aad = if vault.version == 1 {
+        recovery_vault_aad_v1(expected_user_pubkey, vault.kdf_params, &parsed.salt)
+    } else {
+        recovery_vault_aad_v2(expected_user_pubkey, vault.kdf_params, &parsed.salt)
+    };
 
     let mut buf = Zeroizing::new(parsed.ciphertext);
     let plaintext = chacha20_poly1305_open_in_place(
@@ -831,16 +1152,20 @@ fn open_recovery_vault_with_parsed(
     )
     .map_err(|_| VaultDecryptError::WrongPassphrase)?;
 
-    let seed_slice: [u8; 32] = plaintext.try_into().map_err(|_| {
-        VaultDecryptError::InvalidFormat(
-            "decrypted recovery vault payload is not 32 bytes".to_string(),
-        )
+    let signing_key = IdentitySigningKey::from_seed_bytes(plaintext).map_err(|_| {
+        VaultDecryptError::InvalidFormat("decrypted recovery vault seed is invalid".to_string())
     })?;
-    let seed = Zeroizing::new(seed_slice);
     buf.zeroize();
 
-    let signing_key = SigningKey::from_bytes(&seed);
-    if signing_key.verifying_key().to_bytes() != *expected_user_pubkey {
+    if (vault.version == 1 && !signing_key.is_legacy_ed25519())
+        || (vault.version == 2 && signing_key.is_legacy_ed25519())
+    {
+        return Err(VaultDecryptError::InvalidFormat(format!(
+            "recovery vault version {} does not match decrypted key type",
+            vault.version
+        )));
+    }
+    if signing_key.public_key_bytes().as_slice() != expected_user_pubkey {
         return Err(VaultDecryptError::InvalidFormat(
             "decrypted user signing key does not match expected_user_pubkey".to_string(),
         ));
@@ -853,9 +1178,9 @@ fn open_recovery_vault_with_parsed(
 /// the resulting key matches `expected_user_pubkey`.
 pub fn decrypt_recovery_vault_with_derived_key(
     vault: &RecoveryVaultBlob,
-    expected_user_pubkey: &[u8; 32],
+    expected_user_pubkey: &[u8],
     derived_key: &[u8; 32],
-) -> std::result::Result<SigningKey, VaultDecryptError> {
+) -> std::result::Result<IdentitySigningKey, VaultDecryptError> {
     let parsed = parse_and_validate_vault(vault)?;
     open_recovery_vault_with_parsed(vault, parsed, expected_user_pubkey, derived_key)
 }
@@ -864,9 +1189,9 @@ pub fn decrypt_recovery_vault_with_derived_key(
 /// `expected_user_pubkey`.
 pub fn decrypt_recovery_vault(
     vault: &RecoveryVaultBlob,
-    expected_user_pubkey: &[u8; 32],
+    expected_user_pubkey: &[u8],
     passphrase: &str,
-) -> std::result::Result<SigningKey, VaultDecryptError> {
+) -> std::result::Result<IdentitySigningKey, VaultDecryptError> {
     let parsed = parse_and_validate_vault(vault)?;
     if passphrase.is_empty() {
         return Err(VaultDecryptError::WrongPassphrase);
@@ -877,10 +1202,26 @@ pub fn decrypt_recovery_vault(
     open_recovery_vault_with_parsed(vault, parsed, expected_user_pubkey, &key)
 }
 
-fn recovery_vault_aad(user_pubkey: &[u8; 32], params: ScryptParams, salt: &[u8]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(DOMAIN_RECOVERY_VAULT_AAD.len() + 32 + 6 + 1 + 4 + 4 + salt.len());
+fn recovery_vault_aad_v1(user_pubkey: &[u8], params: ScryptParams, salt: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        DOMAIN_RECOVERY_VAULT_AAD.len() + user_pubkey.len() + 6 + 1 + 4 + 4 + salt.len(),
+    );
     aad.extend_from_slice(DOMAIN_RECOVERY_VAULT_AAD);
     aad.extend_from_slice(user_pubkey);
+    aad.extend_from_slice(b"scrypt");
+    aad.push(params.log_n);
+    aad.extend_from_slice(&params.r.to_be_bytes());
+    aad.extend_from_slice(&params.p.to_be_bytes());
+    aad.extend_from_slice(salt);
+    aad
+}
+
+fn recovery_vault_aad_v2(user_pubkey: &[u8], params: ScryptParams, salt: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        DOMAIN_RECOVERY_VAULT_AAD_V2.len() + 4 + user_pubkey.len() + 6 + 1 + 4 + 4 + salt.len(),
+    );
+    aad.extend_from_slice(DOMAIN_RECOVERY_VAULT_AAD_V2);
+    push_len_prefixed(&mut aad, user_pubkey);
     aad.extend_from_slice(b"scrypt");
     aad.push(params.log_n);
     aad.extend_from_slice(&params.r.to_be_bytes());
@@ -913,18 +1254,14 @@ fn decode_base64_fixed<const N: usize>(raw: &str, label: &str) -> Result<[u8; N]
         .map_err(|_| anyhow!("{label} must decode to {N} bytes"))
 }
 
-fn decode_seed_32(b64: &str, label: &str) -> Result<Zeroizing<[u8; 32]>> {
-    let mut vec = URL_SAFE_NO_PAD
-        .decode(b64.trim())
-        .with_context(|| format!("invalid URL-safe base64 in {label}"))?;
-    if vec.len() != 32 {
-        vec.zeroize();
-        bail!("{label} must decode to 32 bytes");
-    }
-    let mut seed = Zeroizing::new([0u8; 32]);
-    seed.copy_from_slice(&vec);
-    vec.zeroize();
-    Ok(seed)
+fn decode_identity_signing_key(b64: &str, label: &str) -> Result<IdentitySigningKey> {
+    let seed_vec = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(b64.trim())
+            .with_context(|| format!("invalid URL-safe base64 in {label}"))?,
+    );
+    IdentitySigningKey::from_seed_bytes(&seed_vec)
+        .map_err(|e| anyhow!("{label} contains invalid identity seed ({e})"))
 }
 
 fn x25519_public_from_secret(secret: &[u8; 32]) -> [u8; 32] {
@@ -1339,17 +1676,23 @@ mod tests {
 
     #[test]
     fn test_parse_user_pubkey_token() {
-        let sk = SigningKey::from_bytes(&[0x42; 32]);
-        let pk = sk.verifying_key().to_bytes();
-        let token = format!("  sc_pub_{} \n", hex::encode(pk));
-        assert_eq!(parse_user_pubkey_token(&token).unwrap(), pk);
+        let sk_v2 = IdentitySigningKey::from_v2_master_seed(&[0x42; 48]);
+        let pk_v2 = sk_v2.public_key_bytes();
+        let tok_v2 = format!("  sc_pub2_{} \n", URL_SAFE_NO_PAD.encode(&pk_v2));
+        assert_eq!(parse_user_pubkey_token(&tok_v2).unwrap(), pk_v2);
 
-        let upper = format!("sc_pub_{}", hex::encode_upper(pk));
-        assert_eq!(parse_user_pubkey_token(&upper).unwrap(), pk);
+        let sk_v1 = IdentitySigningKey::from_ed25519_seed(&[0x42; 32]);
+        let pk_v1 = sk_v1.public_key_bytes();
+        let token = format!("  sc_pub_{} \n", hex::encode(&pk_v1));
+        assert_eq!(parse_user_pubkey_token(&token).unwrap(), pk_v1);
 
-        assert!(parse_user_pubkey_token(&hex::encode(pk)).is_err());
+        let upper = format!("sc_pub_{}", hex::encode_upper(&pk_v1));
+        assert_eq!(parse_user_pubkey_token(&upper).unwrap(), pk_v1);
+
+        assert!(parse_user_pubkey_token(&hex::encode(&pk_v1)).is_err());
+        assert!(parse_user_pubkey_token(&format!("sc_op_pub2_{}", URL_SAFE_NO_PAD.encode(&pk_v2))).is_err());
         assert!(parse_user_pubkey_token("sc_pub_abcd").is_err());
-        assert!(parse_user_pubkey_token(&format!("sc_pub_{}00", hex::encode(pk))).is_err());
+        assert!(parse_user_pubkey_token(&format!("sc_pub_{}00", hex::encode(&pk_v1))).is_err());
         assert!(parse_user_pubkey_token(&format!("sc_pub_{}zz", &"00".repeat(31))).is_err());
     }
 
@@ -1396,8 +1739,9 @@ mod tests {
 
     #[test]
     fn test_pairing_sas_code_determinism_and_sensitivity() {
-        let user_pk = [0x11u8; 32];
-        let eph_pk = [0x22u8; 32];
+        let user_pk = IdentitySigningKey::from_v2_master_seed(&[0x11u8; 48]).public_key_bytes();
+        let mut eph_pk = vec![PAIRING_KEM_HYBRID_P384_MLKEM768; V2_PAIR_REQ_PUB_LEN];
+        eph_pk[1] = 0x04;
 
         let sas1 = compute_pairing_sas_code(&user_pk, &eph_pk);
         let sas2 = compute_pairing_sas_code(&user_pk, &eph_pk);
@@ -1406,18 +1750,23 @@ mod tests {
         assert_eq!(sas1.as_bytes()[3], b'-');
         assert!(sas1.bytes().enumerate().all(|(i, b)| i == 3 || b.is_ascii_digit()));
 
-        let mut user_pk_flipped = user_pk;
-        user_pk_flipped[0] ^= 0x01;
+        let mut user_pk_flipped = user_pk.clone();
+        user_pk_flipped[50] ^= 0x01;
         assert_ne!(sas1, compute_pairing_sas_code(&user_pk_flipped, &eph_pk));
 
-        let mut eph_pk_flipped = eph_pk;
-        eph_pk_flipped[31] ^= 0x01;
+        let mut eph_pk_flipped = eph_pk.clone();
+        eph_pk_flipped[V2_PAIR_REQ_PUB_LEN - 1] ^= 0x01;
         assert_ne!(sas1, compute_pairing_sas_code(&user_pk, &eph_pk_flipped));
+
+        // Legacy 32B + 32B SAS preserved
+        let v1_sas = compute_pairing_sas_code(&[0x11u8; 32], &[0x22u8; 32]);
+        assert_eq!(v1_sas.len(), 7);
+        assert_eq!(v1_sas.as_bytes()[3], b'-');
     }
 
-    fn make_signed_user_cert(user_sk: &SigningKey) -> UserCert {
-        let op_sk = SigningKey::from_bytes(&[0x99; 32]);
-        let user_pk = user_sk.verifying_key().to_bytes().to_vec();
+    fn make_signed_user_cert(user_sk: &IdentitySigningKey) -> UserCert {
+        let op_sk = IdentitySigningKey::from_v2_master_seed(&[0x99; 48]);
+        let user_pk = user_sk.public_key_bytes();
         let now_sec = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1436,17 +1785,19 @@ mod tests {
 
     #[test]
     fn test_pairing_handoff_roundtrip_and_tamper_rejection() {
-        let user_sk = SigningKey::from_bytes(&[0x33; 32]);
-        let user_pk = user_sk.verifying_key().to_bytes();
+        let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x33; 48]);
+        let user_pk = user_sk.public_key_bytes();
         let user_cert = make_signed_user_cert(&user_sk);
         let pairing_id = "pair_0123456789abcdef";
         let servers = vec!["https://coord1.example.com".to_string()];
         let operator_url = Some("https://op.example.com".to_string());
 
         let req = RequesterPairingKeys::generate().unwrap();
-        let req_node_sk_bytes = req.node_signing_key().to_bytes();
-        let req_node_pub_raw: [u8; 32] = decode_base64_fixed(&req.node_pubkey_b64(), "node_pub").unwrap();
-        let req_eph_pub_raw: [u8; 32] = decode_base64_fixed(&req.eph_x25519_pub_b64(), "eph_pub").unwrap();
+        let req_node_sk_bytes = req.node_signing_key().seed_bytes();
+        let req_node_pub_raw = decode_base64_flexible(&req.node_pubkey_b64()).unwrap();
+        let req_eph_pub_raw = decode_base64_flexible(&req.eph_x25519_pub_b64()).unwrap();
+        assert_eq!(req_node_pub_raw.len(), sshcast_proto::crypto::V2_PUBKEY_LEN);
+        assert_eq!(req_eph_pub_raw.len(), V2_PAIR_REQ_PUB_LEN);
         assert_eq!(req.sas_code(&user_pk), compute_pairing_sas_code(&user_pk, &req_eph_pub_raw));
 
         let env = create_encrypted_pairing_handoff(
@@ -1460,6 +1811,14 @@ mod tests {
             operator_url.clone(),
         )
         .unwrap();
+        assert_eq!(
+            decode_base64_flexible(&env.approver_eph_x25519_pub_b64).unwrap().len(),
+            V2_PAIR_APP_PUB_LEN
+        );
+        assert_eq!(
+            decode_base64_flexible(&env.approver_signature_b64).unwrap().len(),
+            sshcast_proto::crypto::V2_SIG_LEN
+        );
 
         let env_json = serde_json::to_string(&env).unwrap();
         let env_roundtrip: PairingHandoffEnvelope = serde_json::from_str(&env_json).unwrap();
@@ -1467,8 +1826,8 @@ mod tests {
         let verified = req
             .decrypt_and_verify_handoff(pairing_id, &user_pk, &env_roundtrip)
             .unwrap();
-        assert_eq!(verified.user_signing_key.to_bytes(), user_sk.to_bytes());
-        assert_eq!(verified.node_signing_key.to_bytes(), req_node_sk_bytes);
+        assert_eq!(&*verified.user_signing_key.seed_bytes(), &*user_sk.seed_bytes());
+        assert_eq!(&*verified.node_signing_key.seed_bytes(), &*req_node_sk_bytes);
         assert_eq!(verified.grant.node_id, "workstation-b");
         assert_eq!(verified.grant.role, NodeRole::Client as i32);
         assert_eq!(verified.grant.user_cert.unwrap().operator_signature, user_cert.operator_signature);
@@ -1476,10 +1835,10 @@ mod tests {
         assert_eq!(verified.operator_url, operator_url);
 
         // Helper to mint a fresh requester + valid envelope for negative test cases
-        let mint_fresh = |node_pub_override: Option<[u8; 32]>| {
+        let mint_fresh = |node_pub_override: Option<Vec<u8>>| {
             let req_i = RequesterPairingKeys::generate().unwrap();
             let node_pub =
-                node_pub_override.unwrap_or_else(|| req_i.node_signing_key().verifying_key().to_bytes());
+                node_pub_override.unwrap_or_else(|| req_i.node_signing_key().public_key_bytes());
             let env_i = create_encrypted_pairing_handoff(
                 &user_sk,
                 None,
@@ -1503,11 +1862,11 @@ mod tests {
             assert!(req2.decrypt_and_verify_handoff(pairing_id, &user_pk, &env2).is_err());
         }
 
-        // Bad approver signature
+        // Bad approver signature (flip byte in ML-DSA-65 half as well as P-384 half)
         {
             let (req2, mut env2) = mint_fresh(None);
             let mut sig = decode_base64_flexible(&env2.approver_signature_b64).unwrap();
-            sig[0] ^= 0x01;
+            sig[100] ^= 0x01;
             env2.approver_signature_b64 = STANDARD.encode(sig);
             assert!(req2.decrypt_and_verify_handoff(pairing_id, &user_pk, &env2).is_err());
         }
@@ -1521,23 +1880,59 @@ mod tests {
         // Wrong existing_user_pubkey
         {
             let (req2, env2) = mint_fresh(None);
-            let wrong_user_pk = SigningKey::from_bytes(&[0x77; 32]).verifying_key().to_bytes();
+            let wrong_user_pk = IdentitySigningKey::from_v2_master_seed(&[0x77; 48]).public_key_bytes();
             assert!(req2.decrypt_and_verify_handoff(pairing_id, &wrong_user_pk, &env2).is_err());
         }
 
         // Mismatched node_pubkey in signed inner grant
         {
-            let wrong_node_pub = SigningKey::from_bytes(&[0x55; 32]).verifying_key().to_bytes();
+            let wrong_node_pub = IdentitySigningKey::from_v2_master_seed(&[0x55; 48]).public_key_bytes();
             let (req2, env2) = mint_fresh(Some(wrong_node_pub));
             assert!(req2.decrypt_and_verify_handoff(pairing_id, &user_pk, &env2).is_err());
         }
     }
 
     #[test]
+    fn test_legacy_v1_pairing_and_vault_compat() {
+        let user_sk = IdentitySigningKey::from_ed25519_seed(&[0x33; 32]);
+        let user_pk = user_sk.public_key_bytes();
+        let pairing_id = "legacy_pair_01";
+        let req = RequesterPairingKeys::from_seeds(&[0x44; 32], &[0x55; 32]).unwrap();
+        let req_node_pub = req.node_signing_key().public_key_bytes();
+        let req_eph_pub = req.eph_public_bytes().to_vec();
+        assert_eq!(req_eph_pub.len(), 32);
+
+        let env = create_encrypted_pairing_handoff_with_entropy(
+            &user_sk,
+            None,
+            pairing_id,
+            "legacy-ws",
+            &req_node_pub,
+            &req_eph_pub,
+            vec!["https://coord.example.com".to_string()],
+            None,
+            1_700_000_000,
+            &[0x66; 32],
+            [0x77; 12],
+        )
+        .unwrap();
+        let verified = req
+            .decrypt_and_verify_handoff_at(pairing_id, &user_pk, &env, 1_700_000_100)
+            .unwrap();
+        assert_eq!(&*verified.user_signing_key.seed_bytes(), &[0x33; 32]);
+
+        let params = ScryptParams { log_n: 10, r: 8, p: 1 };
+        let v1_blob = encrypt_recovery_vault(&user_sk, "legacy-pass", params).unwrap();
+        assert_eq!(v1_blob.version, 1);
+        let recovered = decrypt_recovery_vault(&v1_blob, &user_pk, "legacy-pass").unwrap();
+        assert_eq!(&*recovered.seed_bytes(), &[0x33; 32]);
+    }
+
+    #[test]
     fn test_recovery_vault_roundtrip_and_errors() {
-        let user_sk = SigningKey::from_bytes(&[0x66; 32]);
-        let user_pk = user_sk.verifying_key().to_bytes();
-        let wrong_pk = SigningKey::from_bytes(&[0x77; 32]).verifying_key().to_bytes();
+        let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x66; 48]);
+        let user_pk = user_sk.public_key_bytes();
+        let wrong_pk = IdentitySigningKey::from_v2_master_seed(&[0x77; 48]).public_key_bytes();
         let passphrase = "correct horse battery staple!";
 
         // Empty passphrase rejected on encrypt
@@ -1549,18 +1944,19 @@ mod tests {
                 .is_err()
         );
 
-        // Fast roundtrip (log_n = 10)
+        // Fast roundtrip (log_n = 10) emits v2 vault
         let fast_params = ScryptParams {
             log_n: 10,
             r: 8,
             p: 1,
         };
         let blob = encrypt_recovery_vault(&user_sk, passphrase, fast_params).unwrap();
+        assert_eq!(blob.version, 2);
         let blob_json = serde_json::to_string(&blob).unwrap();
         let blob_parsed: RecoveryVaultBlob = serde_json::from_str(&blob_json).unwrap();
 
         let recovered = decrypt_recovery_vault(&blob_parsed, &user_pk, passphrase).unwrap();
-        assert_eq!(recovered.to_bytes(), user_sk.to_bytes());
+        assert_eq!(&*recovered.seed_bytes(), &*user_sk.seed_bytes());
 
         // Wrong passphrase -> WrongPassphrase
         assert!(matches!(
@@ -1585,11 +1981,15 @@ mod tests {
 
         // Invalid version / kdf_alg rejected
         let mut bad_ver = blob_parsed.clone();
-        bad_ver.version = 2;
+        bad_ver.version = 99;
         assert!(matches!(
             decrypt_recovery_vault(&bad_ver, &user_pk, passphrase),
             Err(VaultDecryptError::InvalidFormat(_))
         ));
+        let mut mismatched_ver = blob_parsed.clone();
+        mismatched_ver.version = 1;
+        assert!(decrypt_recovery_vault(&mismatched_ver, &user_pk, passphrase).is_err());
+
         let mut bad_alg = blob_parsed;
         bad_alg.kdf_alg = "argon2id".to_string();
         assert!(matches!(
@@ -1602,7 +2002,7 @@ mod tests {
         assert_eq!(default_params, ScryptParams { log_n: 15, r: 8, p: 1 });
         let default_blob = encrypt_recovery_vault(&user_sk, passphrase, default_params).unwrap();
         let default_recovered = decrypt_recovery_vault(&default_blob, &user_pk, passphrase).unwrap();
-        assert_eq!(default_recovered.to_bytes(), user_sk.to_bytes());
+        assert_eq!(&*default_recovered.seed_bytes(), &*user_sk.seed_bytes());
     }
 
     #[test]
@@ -1790,8 +2190,8 @@ mod tests {
 
     #[test]
     fn test_recovery_vault_derived_key_split_roundtrip() {
-        let user_sk = SigningKey::from_bytes(&[0x66; 32]);
-        let user_pk = user_sk.verifying_key().to_bytes();
+        let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x66; 48]);
+        let user_pk = user_sk.public_key_bytes();
         let params = ScryptParams {
             log_n: 10,
             r: 8,
@@ -1803,13 +2203,14 @@ mod tests {
 
         let dk = derive_recovery_vault_key(passphrase, &salt, params).unwrap();
         let blob = encrypt_recovery_vault_with_derived_key(&user_sk, &dk, params, salt, nonce).unwrap();
+        assert_eq!(blob.version, 2);
 
         // Standard decrypt_recovery_vault opens worker-encrypted blob
         let rec1 = decrypt_recovery_vault(&blob, &user_pk, passphrase).unwrap();
-        assert_eq!(rec1.to_bytes(), user_sk.to_bytes());
+        assert_eq!(&*rec1.seed_bytes(), &*user_sk.seed_bytes());
 
         // Split decrypt opens standard encrypted blob
         let rec2 = decrypt_recovery_vault_with_derived_key(&blob, &user_pk, &dk).unwrap();
-        assert_eq!(rec2.to_bytes(), user_sk.to_bytes());
+        assert_eq!(&*rec2.seed_bytes(), &*user_sk.seed_bytes());
     }
 }

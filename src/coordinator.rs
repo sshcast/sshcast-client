@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
-use ed25519_dalek::VerifyingKey;
-use sshcast_proto::crypto::{create_node_auth, derive_user_id, verify_sign_request};
+use sshcast_proto::crypto::{
+    create_node_auth, derive_user_id, validate_public_key_bytes, verify_sign_request,
+};
 use sshcast_proto::v1::client_stream_message::Payload as ClientPayload;
 use sshcast_proto::v1::server_stream_message::Payload as ServerPayload;
 use sshcast_proto::v1::sshcast_service_client::SshcastServiceClient;
@@ -27,6 +28,7 @@ use crate::operator::{
 };
 use crate::pairing::{
     compute_pairing_sas_code, create_encrypted_pairing_handoff, parse_user_pubkey_token,
+    PAIRING_KEM_HYBRID_P384_MLKEM768, V2_PAIR_REQ_PUB_LEN,
 };
 use crate::policy::{ApprovalDecision, PolicyEngine};
 use crate::presence::{current_os_name, now_unix_ms, query_last_input_epoch_ms};
@@ -602,7 +604,7 @@ async fn sleep_or_shutdown(duration: Duration, shutdown_rx: &mut watch::Receiver
     }
 }
 
-fn find_matching_local_user_key(cfg: &ClientConfig) -> Option<(Option<PathBuf>, [u8; 32])> {
+fn find_matching_local_user_key(cfg: &ClientConfig) -> Option<(Option<PathBuf>, Vec<u8>)> {
     let candidate_path = cfg
         .config_path
         .as_ref()
@@ -618,17 +620,14 @@ fn find_matching_local_user_key(cfg: &ClientConfig) -> Option<(Option<PathBuf>, 
     Some((candidate_path, user_pk))
 }
 
-fn decode_b64_32(raw: &str, label: &str) -> Result<[u8; 32]> {
+fn decode_b64_bytes(raw: &str, label: &str) -> Result<Vec<u8>> {
     let trimmed = raw.trim();
-    let bytes = STANDARD
+    STANDARD
         .decode(trimmed)
         .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
         .or_else(|_| URL_SAFE.decode(trimmed))
         .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
-        .with_context(|| format!("invalid base64 in {label}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("{label} must decode to 32 bytes"))
+        .with_context(|| format!("invalid base64 in {label}"))
 }
 
 const PAIRING_POLL_TIMEOUT_SECS: u64 = 25;
@@ -723,11 +722,11 @@ async fn run_pairing_listener(
             recently_handled.insert(req.pairing_id.clone(), Instant::now());
             handled_any = true;
 
-            let req_node_pk = match decode_b64_32(&req.node_pubkey_b64, "node_pubkey_b64") {
+            let req_node_pk = match decode_b64_bytes(&req.node_pubkey_b64, "node_pubkey_b64") {
                 Ok(pk) => {
-                    if let Err(e) = VerifyingKey::from_bytes(&pk) {
+                    if let Err(e) = validate_public_key_bytes(&pk) {
                         tracing::warn!(
-                            "Ignoring pairing request {} with invalid Ed25519 node_pubkey_b64: {}",
+                            "Ignoring pairing request {} with invalid node_pubkey_b64: {}",
                             req.pairing_id,
                             e
                         );
@@ -744,8 +743,22 @@ async fn run_pairing_listener(
                     continue;
                 }
             };
-            let req_eph_pk = match decode_b64_32(&req.eph_x25519_pub_b64, "eph_x25519_pub_b64") {
-                Ok(pk) => pk,
+            let req_eph_pk = match decode_b64_bytes(&req.eph_x25519_pub_b64, "eph_x25519_pub_b64") {
+                Ok(pk) => {
+                    let is_v2 = pk.len() == V2_PAIR_REQ_PUB_LEN
+                        && pk[0] == PAIRING_KEM_HYBRID_P384_MLKEM768
+                        && pk[1] == 0x04;
+                    let is_v1 = pk.len() == 32;
+                    if !is_v2 && !is_v1 {
+                        tracing::warn!(
+                            "Ignoring pairing request {} with unsupported eph_x25519_pub_b64 length {}",
+                            req.pairing_id,
+                            pk.len()
+                        );
+                        continue;
+                    }
+                    pk
+                }
                 Err(e) => {
                     tracing::warn!(
                         "Ignoring pairing request {} with invalid eph_x25519_pub_b64: {:#}",
@@ -860,7 +873,7 @@ async fn run_pairing_listener(
                         continue;
                     }
                 };
-                if user_sk.verifying_key().to_bytes() != user_pk_arr {
+                if user_sk.public_key_bytes() != user_pk_arr {
                     tracing::warn!(
                         "Refusing pairing approval for {}: local user_key.toml changed and no longer matches workstation user_pubkey",
                         req.pairing_id

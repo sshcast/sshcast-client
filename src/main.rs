@@ -22,6 +22,7 @@ use sshcast_client::policy::{ApprovalDecision, PolicyEngine};
 use sshcast_client::prompt::{
     ApprovalPrompter, InteractivePrompter, PairingPromptDetails, PromptDetails, StaticPrompter,
 };
+use sshcast_proto::crypto::format_operator_pubkey_token;
 use sshcast_proto::v1::NodeRole;
 use std::future::Future;
 use std::path::PathBuf;
@@ -70,7 +71,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_browser: bool,
     },
-    /// Generate a new User Root Ed25519 keypair (`user_key.toml`)
+    /// Generate a new Protocol v2 hybrid (P-384 + ML-DSA-65) User Root keypair (`user_key.toml`)
     Keygen {
         /// Optional path for `user_key.toml` (defaults to `~/.config/sshcast/user_key.toml`)
         #[arg(long)]
@@ -80,15 +81,15 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Export the local `user_key.toml` as a compact single-line `scu1_<base64>` token for another workstation
+    /// Export the local `user_key.toml` as a single-line `scu2_<base64>` (or `scu1_<base64>`) token
     ExportKey {
         /// Optional path for `user_key.toml`
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
-    /// Import a `scu1_<base64>` user root key token into `user_key.toml` on this workstation
+    /// Import a `scu2_<base64>` or `scu1_<base64>` user root key token into `user_key.toml` on this workstation
     ImportKey {
-        /// User root key token (`scu1_<base64>`)
+        /// User root key token (`scu2_<base64>` or legacy `scu1_<base64>`)
         #[arg(long)]
         key: String,
 
@@ -118,7 +119,7 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Mint a signed `NodeGrant` (`NODE_ROLE_RELAY`) and output an `sc1_<base64>` bundle for `sshcast-relay init`
+    /// Mint a signed `NodeGrant` (`NODE_ROLE_RELAY`) and output an `sc2_<base64>` bundle for `sshcast-relay init`
     GrantRelay {
         /// Target relay hostname (must match `/proc` hostname on the target server, e.g. `server-x.infra.local`)
         #[arg(long)]
@@ -166,7 +167,7 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
 
-        /// Only print the `sc1_<base64>` enrollment token instead of writing `client.toml` locally
+        /// Only print the `sc2_<base64>` enrollment token instead of writing `client.toml` locally
         #[arg(long, default_value_t = false)]
         bundle_only: bool,
 
@@ -178,9 +179,9 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Initialize `client.toml` (and `user_key.toml` if embedded) on a secondary workstation from an `sc1_<base64>` client bundle
+    /// Initialize `client.toml` (and `user_key.toml` if embedded) on a secondary workstation from an `sc2_`/`sc1_` client bundle
     Init {
-        /// Client enrollment bundle token (`sc1_<base64>`)
+        /// Client enrollment bundle token (`sc2_<base64>` or legacy `sc1_<base64>`)
         #[arg(long)]
         bundle: String,
 
@@ -374,7 +375,7 @@ async fn main() -> Result<()> {
         }
         Commands::Keygen { key_file, force } => {
             let out = run_keygen(key_file.as_deref(), force)?;
-            println!("Generated User Root Ed25519 keypair!");
+            println!("Generated Protocol v2 hybrid User Root keypair!");
             println!("  Saved to:          {}", out.key_path.display());
             println!("  User ID:           {}", out.user_id);
             println!("  Server Allowlist:  {}", out.user_pubkey_token);
@@ -396,7 +397,7 @@ async fn main() -> Result<()> {
             force,
         } => {
             let out = import_user_root_key(&key, key_file.as_deref(), config.as_deref(), force)?;
-            println!("Imported User Root Ed25519 keypair!");
+            println!("Imported User Root keypair!");
             println!("  Saved to:          {}", out.key_path.display());
             println!("  User ID:           {}", out.user_id);
             println!("  Server Allowlist:  {}", out.user_pubkey_token);
@@ -413,10 +414,9 @@ async fn main() -> Result<()> {
                 "Imported Operator-Signed User Certificate for '{}'!",
                 parsed_cert.user_id
             );
-            println!(
-                "  Operator Pubkey:   sc_op_pub_{}",
-                hex::encode(&parsed_cert.operator_pubkey)
-            );
+            let op_pub_tok = format_operator_pubkey_token(&parsed_cert.operator_pubkey)
+                .unwrap_or_else(|_| format!("sc_op_pub_{}", hex::encode(&parsed_cert.operator_pubkey)));
+            println!("  Operator Pubkey:   {op_pub_tok}");
             if let Some(kp) = updated_key {
                 println!("  Updated root key:  {}", kp.display());
             }
@@ -1171,7 +1171,7 @@ async fn run_recovery_command(action: RecoveryAction) -> Result<()> {
             let cfg = ClientConfig::load(config.as_deref())?;
             let op_url = resolve_recovery_operator_url(&cfg, operator.as_deref()).await?;
             let user_sk = load_user_signing_key(key_file.as_deref())?;
-            if user_sk.verifying_key().to_bytes().as_slice() != cfg.grant.user_pubkey.as_slice() {
+            if user_sk.public_key_bytes().as_slice() != cfg.grant.user_pubkey.as_slice() {
                 anyhow::bail!(
                     "local user_key.toml does not match this workstation's enrolled user ({}) in client.toml",
                     cfg.grant.user_id

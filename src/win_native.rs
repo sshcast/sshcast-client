@@ -261,7 +261,7 @@ pub async fn prompt_task_dialog(
         ));
         let expanded_ctrl = to_wide("Hide process & key details");
         let collapsed_ctrl = to_wide("Show process & key details");
-        let footer = to_wide("End-to-end Ed25519 signature verified against your user root key.");
+        let footer = to_wide("End-to-end cryptographic signature verified against your user root key.");
 
         let btn1_text = to_wide(&format!(
             "Approve Once\nSign this single request for {}",
@@ -654,9 +654,10 @@ fn spawn_status_dialog(ctx: Arc<TraySharedContext>) {
         unsafe {
             let cert_str = match &cfg.grant.user_cert {
                 Some(cert) => {
-                    let op_hex = hex::encode(&cert.operator_pubkey);
-                    let short_op = &op_hex[..12.min(op_hex.len())];
-                    format!("Certified (sc_op_pub_{short_op}...)")
+                    let op_tok = sshcast_proto::crypto::format_operator_pubkey_token(&cert.operator_pubkey)
+                        .unwrap_or_else(|_| format!("sc_op_pub_{}", hex::encode(&cert.operator_pubkey)));
+                    let short_op = &op_tok[..22.min(op_tok.len())];
+                    format!("Certified ({short_op}...)")
                 }
                 None => "None (static public key)".to_string(),
             };

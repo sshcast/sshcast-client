@@ -1,19 +1,20 @@
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use ed25519_dalek::SigningKey;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, USER_AGENT};
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use prost::Message;
-use rand::rngs::OsRng;
 use rustls::pki_types::ServerName;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sshcast_proto::bundle::{decode_user_cert_token, EnrollmentBundle};
-use sshcast_proto::crypto::{create_node_auth, derive_user_id, verify_user_cert};
+use sshcast_proto::crypto::{
+    create_node_auth, derive_user_id, format_user_pubkey_token, verify_user_cert,
+    IdentitySigningKey,
+};
 use sshcast_proto::dns::{normalize_coordinator_url, resolve_swarm_discovery};
 use sshcast_proto::v1::{NodeGrant, NodeRole, UserCert};
 use std::fmt;
@@ -196,7 +197,7 @@ async fn send_http_json(
 
 /// Builds a base64-encoded `NodeAuth` with `user_cert = None` so operator endpoints can
 /// authenticate requests even when a workstation's `UserCert` is missing or expired.
-pub fn build_node_auth_b64(grant: &NodeGrant, node_signing_key: &SigningKey) -> Result<String> {
+pub fn build_node_auth_b64(grant: &NodeGrant, node_signing_key: &IdentitySigningKey) -> Result<String> {
     let mut auth_grant = grant.clone();
     auth_grant.user_cert = None;
     let auth = create_node_auth(auth_grant, node_signing_key, now_unix_ms())?;
@@ -277,7 +278,7 @@ async fn post_operator_json_with_timeout<T: DeserializeOwned>(
 pub async fn renew_user_cert_http(
     operator_url: &str,
     grant: &NodeGrant,
-    node_signing_key: &SigningKey,
+    node_signing_key: &IdentitySigningKey,
 ) -> Result<UserCert> {
     let payload = json!({
         "node_auth_proto_b64": build_node_auth_b64(grant, node_signing_key)?,
@@ -366,8 +367,8 @@ pub struct StartedEnrollment {
     pub node_name: String,
     pub key_path: PathBuf,
     pub config_path: PathBuf,
-    existing_local_user_sk: Option<SigningKey>,
-    candidate_user_sk: SigningKey,
+    existing_local_user_sk: Option<IdentitySigningKey>,
+    candidate_user_sk: IdentitySigningKey,
     pairing_keys: Option<RequesterPairingKeys>,
     node_override_provided: bool,
     explicit_operator_url_provided: bool,
@@ -394,7 +395,7 @@ impl fmt::Debug for StartedEnrollment {
 pub struct PendingPairingInfo {
     pub pairing_id: String,
     pub existing_user_pubkey_token: String,
-    pub existing_user_pubkey: [u8; 32],
+    pub existing_user_pubkey: Vec<u8>,
     pub github_login: String,
     pub sas_code: String,
     pub has_recovery_vault: bool,
@@ -410,7 +411,7 @@ pub enum EnrollPollStep {
     PairingRequired(PendingPairingInfo),
     Paired {
         pairing_id: String,
-        existing_user_pubkey: [u8; 32],
+        existing_user_pubkey: Vec<u8>,
         approver_node_id: String,
         envelope: PairingHandoffEnvelope,
     },
@@ -454,11 +455,9 @@ where
     };
     let candidate_user_sk = existing_local_user_sk
         .clone()
-        .unwrap_or_else(|| SigningKey::generate(&mut OsRng));
-    let user_pubkey_token = format!(
-        "sc_pub_{}",
-        hex::encode(candidate_user_sk.verifying_key().to_bytes())
-    );
+        .unwrap_or_else(IdentitySigningKey::generate);
+    let user_pubkey_token = format_user_pubkey_token(&candidate_user_sk.public_key_bytes())
+        .context("failed to format candidate user public key token")?;
 
     let node_override_provided = node_override
         .map(|s| !s.trim().is_empty())
@@ -657,12 +656,12 @@ pub async fn poll_enrollment_once(started: &StartedEnrollment) -> Result<EnrollP
 
 fn finalize_with_user_signing_key(
     started: &StartedEnrollment,
-    user_sk: &SigningKey,
+    user_sk: &IdentitySigningKey,
     cert_token: &str,
     force_save_key: bool,
     force_rewrite_client_cfg: bool,
 ) -> Result<LoginOutcome> {
-    let expected_pub = user_sk.verifying_key().to_bytes();
+    let expected_pub = user_sk.public_key_bytes();
     let pre_cert = decode_user_cert_token(cert_token)
         .context("failed to decode sc_cert_ user certificate token")?;
     verify_user_cert(&pre_cert, &expected_pub, now_unix_sec())
@@ -704,7 +703,8 @@ fn finalize_with_user_signing_key(
 
     Ok(LoginOutcome {
         user_id: derive_user_id(&expected_pub),
-        user_pubkey_token: format!("sc_pub_{}", hex::encode(expected_pub)),
+        user_pubkey_token: format_user_pubkey_token(&expected_pub)
+            .context("failed to format user public key token")?,
         operator_url: started.operator_url.clone(),
         cert: parsed_cert,
         key_path: started.key_path.clone(),
@@ -726,7 +726,7 @@ pub fn finalize_new_or_same_key_enrollment(
 /// and delivers the encrypted [`PairingHandoffEnvelope`].
 pub async fn complete_paired_enrollment(
     mut started: StartedEnrollment,
-    existing_user_pubkey: &[u8; 32],
+    existing_user_pubkey: &[u8],
     pairing_id: &str,
     envelope: &PairingHandoffEnvelope,
 ) -> Result<LoginOutcome> {
@@ -1133,7 +1133,7 @@ pub struct PendingDevicePairingRequest {
 pub async fn poll_pending_pairing_requests_http(
     operator_url: &str,
     grant: &NodeGrant,
-    node_signing_key: &SigningKey,
+    node_signing_key: &IdentitySigningKey,
     timeout_secs: u64,
 ) -> Result<Vec<PendingDevicePairingRequest>> {
     let payload = json!({
@@ -1156,7 +1156,7 @@ pub async fn poll_pending_pairing_requests_http(
 pub async fn respond_to_pairing_request_http(
     operator_url: &str,
     grant: &NodeGrant,
-    node_signing_key: &SigningKey,
+    node_signing_key: &IdentitySigningKey,
     pairing_id: &str,
     approved: bool,
     envelope: Option<&PairingHandoffEnvelope>,
@@ -1199,7 +1199,7 @@ pub async fn respond_to_pairing_request_http(
 pub async fn upload_recovery_vault_http(
     operator_url: &str,
     grant: &NodeGrant,
-    node_signing_key: &SigningKey,
+    node_signing_key: &IdentitySigningKey,
     vault: &RecoveryVaultBlob,
 ) -> Result<i64> {
     let payload = json!({
@@ -1222,7 +1222,7 @@ pub async fn upload_recovery_vault_http(
 pub async fn get_recovery_vault_status_http(
     operator_url: &str,
     grant: &NodeGrant,
-    node_signing_key: &SigningKey,
+    node_signing_key: &IdentitySigningKey,
 ) -> Result<(bool, i64)> {
     let payload = json!({
         "node_auth_proto_b64": build_node_auth_b64(grant, node_signing_key)?,
@@ -1243,7 +1243,7 @@ pub async fn get_recovery_vault_status_http(
 pub async fn delete_recovery_vault_http(
     operator_url: &str,
     grant: &NodeGrant,
-    node_signing_key: &SigningKey,
+    node_signing_key: &IdentitySigningKey,
 ) -> Result<()> {
     let payload = json!({
         "node_auth_proto_b64": build_node_auth_b64(grant, node_signing_key)?,
