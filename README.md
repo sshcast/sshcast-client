@@ -14,7 +14,9 @@ Cross-platform Workstation GUI & Enrollment CLI for the **Sshcast** Roaming SSH 
     4. **`[Deny (Esc)]`**: Rejects the request (`SSH_AGENT_FAILURE`).
   - Automatically dismisses the dialog if `CancelSignRequest` arrives from a coordinator (e.g., answered on another workstation).
 - **End-to-End Zero-Trust Verification (`src/coordinator.rs`):**
-  - Independently verifies the relay's `NodeGrant` signature against `user_pubkey`, verifies `ProcessContext.hostname == NodeGrant.node_id`, and verifies the relay's Ed25519 signature over the `SignRequest` before showing any UI or accessing the local SSH agent.
+  - Independently verifies the relay's `NodeGrant` signature against `user_pubkey`, verifies `ProcessContext.hostname == NodeGrant.node_id`, and verifies the relay's signature (Protocol v2 Hybrid ECDSA P-384 + ML-DSA-65, or legacy v1 Ed25519) over the `SignRequest` before showing any UI or accessing the local SSH agent.
+- **Built-In SSH Key & Hybrid Transport Hardening:**
+  - Built-in workstation SSH key generation defaults to **ECDSA P-384** (`ecdsa-sha2-nistp384`, with P-521, RSA, and legacy Ed25519 supported), and HTTPS connections to `sshcast-operator` use `rustls` with `aws-lc-rs` + `prefer-post-quantum` (`X25519MLKEM768`).
 - **Local OS SSH Agent Bridge & Key Filtering (`src/local_agent.rs`):**
   - Connects to `$SSH_AUTH_SOCK` on Linux/macOS (`UnixStream`) and `\\.\pipe\openssh-ssh-agent` on Windows (`NamedPipe`).
   - Filters exported keys by `allowed_fingerprints`, `allowed_comment_substrings`, and `excluded_fingerprints` in `~/.config/sshcast/client.toml`.
@@ -22,7 +24,7 @@ Cross-platform Workstation GUI & Enrollment CLI for the **Sshcast** Roaming SSH 
 ## Quickstart & Enrollment CLI
 
 ```bash
-# 1. Generate User Root Ed25519 keypair (~/.config/sshcast/user_key.toml)
+# 1. Generate User Root Protocol v2 hybrid identity keypair (ECDSA P-384 + ML-DSA-65, ~/.config/sshcast/user_key.toml)
 sshcast-client keygen
 
 # 2. Enroll this workstation (~/.config/sshcast/client.toml)
