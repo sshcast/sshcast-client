@@ -1,13 +1,14 @@
 use anyhow::{Context, Result};
 use sshcast_proto::ssh::{parse_public_key_blob, LoadedSshKey, SshKeyError};
 use sshcast_proto::v1::PublicKey;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::config::{expand_tilde_path, ClientConfig, ClientConfigFile, KeyFilterConfig};
+use crate::config::{
+    expand_tilde_path, terminal_echo, ClientConfig, ClientConfigFile, KeyFilterConfig,
+};
 
 pub const SSH_AGENT_FAILURE: u8 = 5;
 pub const SSH2_AGENTC_REQUEST_IDENTITIES: u8 = 11;
@@ -62,6 +63,8 @@ pub struct LoadedKeyEntry {
     pub key: LoadedSshKey,
     /// Origin of this built-in key (e.g. `~/.ssh/id_ed25519`, `inline`, or `memory`)
     pub source: String,
+    /// Original PEM text when added via `ui_add_key_from_pem`, so encrypted inline keys can be removed cleanly from `client.toml`.
+    pub source_pem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,18 +129,29 @@ impl LocalAgentConnector {
 
         for (idx, inline_pem) in cfg.ssh_keys_inline.iter().enumerate() {
             let label = format!("client.toml ssh_keys_inline[{idx}]");
-            let pk = connector.load_private_key_pem_with_prompt(
+            match connector.load_private_key_pem_with_prompt(
                 inline_pem,
                 &label,
                 "inline",
                 interactive_passphrase_prompt,
-            )?;
-            tracing::info!(
-                "Loaded built-in inline SSH key: {} {} ({})",
-                pk.key_type,
-                pk.fingerprint_sha256,
-                pk.comment
-            );
+            ) {
+                Ok(pk) => {
+                    connector.set_source_pem(&pk.key_blob, inline_pem.trim().to_string());
+                    tracing::info!(
+                        "Loaded built-in inline SSH key: {} {} ({})",
+                        pk.key_type,
+                        pk.fingerprint_sha256,
+                        pk.comment
+                    );
+                }
+                Err(e) if !interactive_passphrase_prompt && e.to_string().contains("is encrypted") => {
+                    tracing::warn!(
+                        "Skipping passphrase-protected inline SSH key {} in non-interactive tray mode; unlock via SSHCAST_SSH_PASSPHRASE or Manage SSH Keys",
+                        label
+                    );
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         let mut all_paths: Vec<(String, PathBuf)> = cfg
@@ -153,18 +167,28 @@ impl LocalAgentConnector {
         }
 
         for (raw_label, path) in &all_paths {
-            let pk = connector.load_private_key_file_with_source_interactive(
+            match connector.load_private_key_file_with_source_interactive(
                 path,
                 raw_label,
                 interactive_passphrase_prompt,
-            )?;
-            tracing::info!(
-                "Loaded built-in SSH key from {}: {} {} ({})",
-                path.display(),
-                pk.key_type,
-                pk.fingerprint_sha256,
-                pk.comment
-            );
+            ) {
+                Ok(pk) => {
+                    tracing::info!(
+                        "Loaded built-in SSH key from {}: {} {} ({})",
+                        path.display(),
+                        pk.key_type,
+                        pk.fingerprint_sha256,
+                        pk.comment
+                    );
+                }
+                Err(e) if !interactive_passphrase_prompt && e.to_string().contains("is encrypted") => {
+                    tracing::warn!(
+                        "Skipping passphrase-protected SSH key {} in non-interactive tray mode",
+                        path.display()
+                    );
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         Ok(connector)
@@ -226,9 +250,17 @@ impl LocalAgentConnector {
             guard.push(LoadedKeyEntry {
                 key,
                 source: source_str,
+                source_pem: None,
             });
         }
         pk
+    }
+
+    pub fn set_source_pem(&self, key_blob: &[u8], pem: String) {
+        let mut guard = self.loaded_keys.write().expect("loaded_keys lock poisoned");
+        if let Some(existing) = guard.iter_mut().find(|e| e.key.key_blob() == key_blob) {
+            existing.source_pem = Some(pem);
+        }
     }
 
     /// Parses an OpenSSH PEM private key and loads it into the built-in in-memory agent.
@@ -982,18 +1014,21 @@ impl LocalAgentConnector {
             other => anyhow::Error::new(other),
         })?;
 
-        let exported_pem = key.to_openssh_pem();
+        // Preserve the original PEM verbatim (including passphrase encryption if present) instead of stripping passphrases.
+        let persisted_pem = trimmed.to_string();
+        let fp = key.fingerprint_sha256().to_string();
         let pk = self.add_loaded_key_with_source(key, "inline".to_string());
+        self.set_source_pem(&pk.key_blob, persisted_pem.clone());
 
         if let Ok((resolved_cfg_path, mut cfg_file)) = ClientConfigFile::load(cfg_path) {
-            let fp = pk.fingerprint_sha256.clone();
             let already_inline = cfg_file.ssh_keys_inline.iter().any(|existing| {
-                LoadedSshKey::parse_openssh_pem(existing, None)
-                    .map(|k| k.fingerprint_sha256() == fp)
-                    .unwrap_or(false)
+                existing.trim() == persisted_pem
+                    || LoadedSshKey::parse_openssh_pem(existing, None)
+                        .map(|k| k.fingerprint_sha256() == fp)
+                        .unwrap_or(false)
             });
             if !already_inline {
-                cfg_file.ssh_keys_inline.push(exported_pem);
+                cfg_file.ssh_keys_inline.push(persisted_pem);
                 cfg_file.save(Some(&resolved_cfg_path))?;
             }
         }
@@ -1013,6 +1048,13 @@ impl LocalAgentConnector {
                 item.source
             );
         }
+        let removed_source_pem = {
+            let guard = self.loaded_keys.read().expect("loaded_keys lock poisoned");
+            guard
+                .iter()
+                .find(|e| e.key.fingerprint_sha256() == item.fingerprint_sha256)
+                .and_then(|e| e.source_pem.clone())
+        };
         let removed = self.remove_loaded_key(&item.fingerprint_sha256);
         if let Ok((resolved_cfg_path, mut cfg_file)) = ClientConfigFile::load(cfg_path) {
             let target_expanded = expand_tilde_path(&item.source);
@@ -1022,6 +1064,11 @@ impl LocalAgentConnector {
             });
             let before_inline = cfg_file.ssh_keys_inline.len();
             cfg_file.ssh_keys_inline.retain(|pem| {
+                if let Some(ref sp) = removed_source_pem {
+                    if pem.trim() == sp.trim() {
+                        return false;
+                    }
+                }
                 LoadedSshKey::parse_openssh_pem(pem, None)
                     .map(|k| k.fingerprint_sha256() != item.fingerprint_sha256)
                     .unwrap_or(true)
@@ -1047,14 +1094,10 @@ impl LocalAgentConnector {
 }
 
 fn prompt_key_passphrase(label: &str) -> Result<String> {
-    eprint!("Enter passphrase for SSH key '{label}': ");
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
+    let prompt = format!("Enter passphrase for SSH key '{label}': ");
+    let pass = terminal_echo::read_passphrase_hidden(&prompt)
         .context("failed to read passphrase from stdin")?;
-    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
-    Ok(trimmed)
+    Ok((*pass).clone())
 }
 
 pub fn is_filter_active(filter: &KeyFilterConfig) -> bool {

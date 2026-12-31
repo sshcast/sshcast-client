@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use sshcast_client::config::{expand_tilde_path, ClientConfig, ClientConfigFile};
+use sshcast_client::config::{
+    default_user_key_path, expand_tilde_path, terminal_echo, wipe_local_config_files, ClientConfig,
+    ClientConfigFile,
+};
 use sshcast_client::coordinator::WorkstationManager;
 use sshcast_client::enroll::{
     decode_enrollment_bundle_token, encode_enrollment_bundle_token, export_user_root_key,
@@ -258,6 +261,46 @@ enum Commands {
         /// Optional override for local Zellij Web HTTP proxy port (default from client.toml: 18080; 0 to disable)
         #[arg(long)]
         zellij_port: Option<u16>,
+
+        /// Disable reporting keyboard/mouse idle timestamp and OS name to coordinators
+        #[arg(long = "no-presence", default_value_t = false)]
+        no_presence: bool,
+
+        /// Disable background long-polling for incoming device pairing requests
+        #[arg(long = "no-pairing-poll", default_value_t = false)]
+        no_pairing_poll: bool,
+    },
+    /// Sign out and wipe local Sshcast enrollment config and root key files on this workstation
+    Logout {
+        /// Optional path to `client.toml`
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Optional path to `user_key.toml`
+        #[arg(long)]
+        user_key: Option<PathBuf>,
+
+        /// Skip confirmation prompt
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
+    },
+    /// Permanently delete your account from the Operator and wipe local Sshcast config/key files
+    DeleteAccount {
+        /// Optional path to `client.toml`
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Optional path to `user_key.toml`
+        #[arg(long)]
+        user_key: Option<PathBuf>,
+
+        /// Explicit Operator URL override (e.g. `https://op.sshcast.net`)
+        #[arg(long)]
+        operator: Option<String>,
+
+        /// Skip confirmation prompt
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
     },
     /// Open the local Zellij Web dashboard (or a specific remote relay host/session) in your browser
     Zellij {
@@ -354,6 +397,8 @@ async fn main() -> Result<()> {
         force_active: false,
         auto_approve: false,
         zellij_port: None,
+        no_presence: false,
+        no_pairing_poll: false,
     }) {
         Commands::Login {
             domain,
@@ -619,6 +664,8 @@ async fn main() -> Result<()> {
             force_active,
             auto_approve,
             zellij_port,
+            no_presence,
+            no_pairing_poll,
         } => {
             let mut cfg = ClientConfig::load(config.as_deref())?;
             if let Some(sock) = agent_socket {
@@ -629,6 +676,12 @@ async fn main() -> Result<()> {
             }
             if force_active {
                 cfg.force_active = true;
+            }
+            if no_presence {
+                cfg.report_presence = false;
+            }
+            if no_pairing_poll {
+                cfg.enable_pairing_poll = false;
             }
             if let Some(zp) = zellij_port {
                 cfg.zellij_listen_port = zp;
@@ -654,6 +707,86 @@ async fn main() -> Result<()> {
             let manager = WorkstationManager::new(cfg, local_agent, policy, prompter);
             manager.run(shutdown_rx).await
         }
+        Commands::Logout {
+            config,
+            user_key,
+            yes,
+        } => {
+            if !yes {
+                print!("Sign out and delete local Sshcast config/key files? [y/N]: ");
+                use std::io::Write;
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    println!("Aborted.");
+                    return Ok(());
+                }
+            }
+            let removed = wipe_local_config_files(config.as_deref(), user_key.as_deref())?;
+            if removed.is_empty() {
+                println!("No local Sshcast config or key files were found.");
+            } else {
+                println!("Removed local files:");
+                for p in removed {
+                    println!("  - {}", p.display());
+                }
+            }
+            Ok(())
+        }
+        Commands::DeleteAccount {
+            config,
+            user_key,
+            operator,
+            yes,
+        } => {
+            let cfg = ClientConfig::load(config.as_deref())?;
+            let effective_key_path = match user_key {
+                Some(p) => p,
+                None => cfg
+                    .config_path
+                    .as_deref()
+                    .and_then(|p| p.parent().map(|d| d.join("user_key.toml")))
+                    .unwrap_or(default_user_key_path()?),
+            };
+            let user_sk = load_user_signing_key(Some(&effective_key_path)).context(
+                "delete-account requires your local user root key (user_key.toml) to sign the deletion request",
+            )?;
+            let op_url = sshcast_client::operator::resolve_operator_url(
+                operator.as_deref().or(cfg.operator_url.as_deref()),
+                &cfg.servers,
+            )
+            .ok_or_else(|| {
+                anyhow::anyhow!("could not determine operator URL (pass --operator https://...)")
+            })?;
+            if !yes {
+                println!("This will PERMANENTLY delete your Sshcast account ({}) from {op_url},", cfg.grant.user_id);
+                println!("cascade-delete any recovery vault and pending pairing requests, and wipe local config/key files.");
+                println!("Note: already-issued UserCerts expire naturally within up to 7 days; backups roll off within 30 days.");
+                print!("Type DELETE to confirm: ");
+                use std::io::Write;
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if answer.trim() != "DELETE" {
+                    println!("Aborted.");
+                    return Ok(());
+                }
+            }
+            sshcast_client::operator::delete_account_http(
+                &op_url,
+                &cfg.grant,
+                &cfg.node_signing_key,
+                &user_sk,
+            )
+            .await?;
+            let removed = wipe_local_config_files(config.as_deref(), Some(&effective_key_path))?;
+            println!("Account deleted on {op_url}.");
+            for p in removed {
+                println!("  Removed {}", p.display());
+            }
+            Ok(())
+        }
         Commands::Zellij {
             host,
             session,
@@ -667,21 +800,8 @@ async fn main() -> Result<()> {
                 (Some(h), None) => format!("http://{h}.localhost:{port}/"),
                 (None, _) => format!("http://localhost:{port}/"),
             };
-            println!("Opening {url}");
-            #[cfg(target_os = "windows")]
-            {
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", &url])
-                    .spawn();
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = std::process::Command::new("open").arg(&url).spawn();
-            }
-            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-            {
-                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-            }
+            println!("The Zellij Web proxy requires the per-launch session token from the running sshcast-client or tray menu.");
+            println!("Target URL pattern: {url}?token=<session-token>");
             Ok(())
         }
         Commands::Recovery { action } => run_recovery_command(action).await,
@@ -708,100 +828,10 @@ async fn main() -> Result<()> {
     }
 }
 
-#[cfg(unix)]
-mod terminal_echo {
-    use std::os::unix::io::AsRawFd;
-    use std::sync::Mutex;
-
-    static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);
-
-    pub struct TermiosRestoreGuard {
-        active: bool,
-    }
-
-    impl TermiosRestoreGuard {
-        pub fn disable_echo() -> Option<Self> {
-            let fd = std::io::stdin().as_raw_fd();
-            unsafe {
-                if libc::isatty(fd) != 1 {
-                    return None;
-                }
-                let mut orig: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(fd, &mut orig) != 0 {
-                    return None;
-                }
-                if let Ok(mut saved) = SAVED_TERMIOS.lock() {
-                    if saved.is_none() {
-                        *saved = Some(orig);
-                    }
-                }
-                let mut no_echo = orig;
-                no_echo.c_lflag &= !libc::ECHO;
-                if libc::tcsetattr(fd, libc::TCSANOW, &no_echo) != 0 {
-                    if let Ok(mut saved) = SAVED_TERMIOS.lock() {
-                        *saved = None;
-                    }
-                    return None;
-                }
-            }
-            Some(Self { active: true })
-        }
-    }
-
-    impl Drop for TermiosRestoreGuard {
-        fn drop(&mut self) {
-            if self.active {
-                restore_terminal_echo();
-            }
-        }
-    }
-
-    pub fn restore_terminal_echo() {
-        if let Ok(mut saved) = SAVED_TERMIOS.lock() {
-            if let Some(orig) = saved.take() {
-                let fd = std::io::stdin().as_raw_fd();
-                unsafe {
-                    let _ = libc::tcsetattr(fd, libc::TCSANOW, &orig);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(not(unix))]
-mod terminal_echo {
-    pub struct TermiosRestoreGuard;
-
-    impl TermiosRestoreGuard {
-        pub fn disable_echo() -> Option<Self> {
-            None
-        }
-    }
-
-    pub fn restore_terminal_echo() {}
-}
-
 fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
-    use std::io::Write;
-    print!("{prompt}");
-    std::io::stdout().flush().context("failed to flush stdout")?;
-
-    let guard = terminal_echo::TermiosRestoreGuard::disable_echo();
-    let mut line = Zeroizing::new(String::new());
-    let n = std::io::stdin()
-        .read_line(&mut line)
+    let pass = terminal_echo::read_passphrase_hidden(prompt)
         .context("failed to read passphrase from stdin")?;
-    let had_echo_disabled = guard.is_some();
-    drop(guard);
-    if had_echo_disabled {
-        println!();
-    }
-    if n == 0 {
-        anyhow::bail!("unexpected end of input while reading passphrase");
-    }
-    Ok(Zeroizing::new(
-        line.trim_end_matches(['\r', '\n']).to_string(),
-    ))
+    Ok(pass)
 }
 
 async fn read_passphrase_cancellable<F>(prompt: &str, ctrl_c: &mut F) -> Result<Zeroizing<String>>

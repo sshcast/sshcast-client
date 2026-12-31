@@ -16,14 +16,21 @@ use sshcast_proto::bundle::{
     decode_user_cert_token, EnrollmentBundle, BUNDLE_PREFIX, BUNDLE_PREFIX_V2,
 };
 use sshcast_proto::crypto::{
-    create_node_auth_with_nonce, derive_user_id, format_user_pubkey_token, sign_node_grant,
-    validate_public_key_bytes, verify_node_grant, verify_sign_request, verify_user_cert,
+    canonical_delete_account_bytes, create_node_auth_with_nonce, derive_user_id,
+    format_user_pubkey_token, sign_node_grant, sign_sign_response, validate_public_key_bytes,
+    verify_node_grant, verify_relay_zellij_status, verify_sign_request_e2ee, verify_user_cert,
     CryptoError, IdentitySigningKey, V2_MASTER_SEED_LEN,
+};
+use sshcast_proto::e2ee::{
+    derive_key_routing_tag, derive_user_e2ee_keys, identities_aad,
+    seal_hybrid_envelope_with_entropy, seal_symmetric_envelope_with_nonce, sign_request_aad,
+    sign_response_aad, zellij_status_aad, HybridKemKeypair, AEAD_NONCE_LEN, SYMMETRIC_KEY_LEN,
 };
 use sshcast_proto::ssh::{parse_public_key_blob, parse_ssh_auth_context, LoadedSshKey};
 use sshcast_proto::v1::{
     client_stream_message, server_stream_message, ClientStreamMessage, NodeGrant, NodeRole,
-    PublicKey, ServerStreamMessage, SignAck, SignRequest, SignResponse, WorkstationStatus,
+    PublicKey, PublicKeyListPayload, RelayZellijStatusPayload, ServerStreamMessage, SignAck,
+    SignRequest, SignRequestPayload, SignResponse, SignResponsePayload, WorkstationStatus,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -83,7 +90,7 @@ pub struct WasmWorkstationEngine {
     user_signing_key: Option<IdentitySigningKey>,
     pending_enrollment: Option<WasmPendingEnrollment>,
     keys: Vec<LoadedSshKey>,
-    pending_requests: HashMap<String, SignRequest>,
+    pending_requests: HashMap<String, (SignRequest, Vec<u8>)>,
     nonce_counter: u64,
     last_result_bytes: Vec<u8>,
 }
@@ -91,6 +98,49 @@ pub struct WasmWorkstationEngine {
 impl WasmWorkstationEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn deterministic_entropy(&mut self, domain: &[u8], out: &mut [u8]) {
+        self.nonce_counter = self.nonce_counter.wrapping_add(1);
+        let mut offset = 0usize;
+        let mut block_idx = 0u64;
+        while offset < out.len() {
+            let mut h = Sha256::new();
+            h.update(domain);
+            h.update(self.nonce_counter.to_be_bytes());
+            h.update(block_idx.to_be_bytes());
+            if let Some(ref b) = self.bundle {
+                h.update(&b.grant.node_pubkey);
+            }
+            let digest = h.finalize();
+            let take = (out.len() - offset).min(32);
+            out[offset..offset + take].copy_from_slice(&digest[..take]);
+            offset += take;
+            block_idx = block_idx.wrapping_add(1);
+        }
+    }
+
+    fn resolve_e2ee_keys(&self) -> Result<(HybridKemKeypair, Zeroizing<[u8; SYMMETRIC_KEY_LEN]>), String> {
+        if let Some(ref b) = self.bundle {
+            if let (Some(ref enc_b64), Some(ref id_b64)) =
+                (&b.user_enc_seed_b64, &b.identities_key_b64)
+            {
+                let enc_raw = Zeroizing::new(Self::decode_b64_bytes(enc_b64, "user_enc_seed_b64")?);
+                let id_raw = Zeroizing::new(Self::decode_b64_bytes(id_b64, "identities_key_b64")?);
+                if enc_raw.len() == 32 && id_raw.len() == SYMMETRIC_KEY_LEN {
+                    let mut enc_arr = Zeroizing::new([0u8; 32]);
+                    enc_arr.copy_from_slice(&enc_raw);
+                    let mut id_arr = Zeroizing::new([0u8; SYMMETRIC_KEY_LEN]);
+                    id_arr.copy_from_slice(&id_raw);
+                    return Ok((HybridKemKeypair::from_seed_32(&enc_arr), id_arr));
+                }
+            }
+        }
+        if let Some(ref sk) = self.user_signing_key {
+            let derived = derive_user_e2ee_keys(&sk.seed_bytes());
+            return Ok((derived.user_enc_keypair, derived.identities_key));
+        }
+        Err("Missing v3 E2EE user encryption keys; re-enroll or import a v0.3.0 bundle".to_string())
     }
 
     fn format_user_root_key_token(sk: &IdentitySigningKey) -> String {
@@ -876,6 +926,7 @@ impl WasmWorkstationEngine {
                 };
 
                 let pending = self.pending_enrollment.take().expect("checked above");
+                let e2ee = derive_user_e2ee_keys(&pending.candidate_user_sk.seed_bytes());
                 let mut grant = NodeGrant {
                     user_id: String::new(),
                     user_pubkey: Vec::new(),
@@ -886,9 +937,16 @@ impl WasmWorkstationEngine {
                     expires_at_unix_sec: 0,
                     user_signature: Vec::new(),
                     user_cert: Some(cert),
+                    user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
                 };
                 sign_node_grant(&mut grant, &pending.candidate_user_sk);
-                let bundle = EnrollmentBundle::new(pending.servers, node_sk, grant);
+                let bundle = EnrollmentBundle::new_with_e2ee(
+                    pending.servers,
+                    node_sk,
+                    grant,
+                    Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key)),
+                    Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed)),
+                );
                 let mut resp = Self::build_bundle_summary_json(&bundle, false, true);
                 if let Value::Object(ref mut map) = resp {
                     map.insert("operator_url".to_string(), Value::String(pending.operator_url));
@@ -971,8 +1029,14 @@ impl WasmWorkstationEngine {
                     .unwrap_or(pending.operator_url);
                 let needs_cert_renewal =
                     Self::cert_needs_renewal_at(verified.grant.user_cert.as_ref(), now_unix_sec);
-                let bundle =
-                    EnrollmentBundle::new(servers, verified.node_signing_key, verified.grant);
+                let e2ee = derive_user_e2ee_keys(&verified.user_signing_key.seed_bytes());
+                let bundle = EnrollmentBundle::new_with_e2ee(
+                    servers,
+                    verified.node_signing_key,
+                    verified.grant,
+                    Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key)),
+                    Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed)),
+                );
                 let mut resp = Self::build_bundle_summary_json(&bundle, false, true);
                 if let Value::Object(ref mut map) = resp {
                     map.insert("operator_url".to_string(), Value::String(op_url));
@@ -1145,6 +1209,7 @@ impl WasmWorkstationEngine {
                     });
                 };
 
+                let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
                 let mut grant = NodeGrant {
                     user_id: String::new(),
                     user_pubkey: Vec::new(),
@@ -1155,9 +1220,16 @@ impl WasmWorkstationEngine {
                     expires_at_unix_sec: 0,
                     user_signature: Vec::new(),
                     user_cert: None,
+                    user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
                 };
                 sign_node_grant(&mut grant, &user_sk);
-                let bundle = EnrollmentBundle::new(servers, node_sk, grant);
+                let bundle = EnrollmentBundle::new_with_e2ee(
+                    servers,
+                    node_sk,
+                    grant,
+                    Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key)),
+                    Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed)),
+                );
                 self.user_signing_key = Some(user_sk);
                 self.bundle = Some(bundle);
 
@@ -1459,6 +1531,7 @@ impl WasmWorkstationEngine {
                     now_unix_sec.saturating_add(expires_days.saturating_mul(86_400))
                 };
 
+                let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
                 let mut grant = NodeGrant {
                     user_id: String::new(),
                     user_pubkey: Vec::new(),
@@ -1469,9 +1542,21 @@ impl WasmWorkstationEngine {
                     expires_at_unix_sec,
                     user_signature: Vec::new(),
                     user_cert: verified_cert,
+                    user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
                 };
                 sign_node_grant(&mut grant, user_sk);
-                let minted = EnrollmentBundle::new(servers, node_sk, grant);
+                let enc_seed_opt = if role == NodeRole::Client {
+                    Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed))
+                } else {
+                    None
+                };
+                let minted = EnrollmentBundle::new_with_e2ee(
+                    servers,
+                    node_sk,
+                    grant,
+                    Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key)),
+                    enc_seed_opt,
+                );
                 let base_token = match minted.encode() {
                     Ok(t) => t,
                     Err(e) => return json!({ "ok": false, "error": e.to_string() }),
@@ -1724,6 +1809,50 @@ impl WasmWorkstationEngine {
                     "frame_b64": STANDARD.encode(msg.encode_to_vec()),
                 })
             }
+            "build_delete_account_request" => {
+                let Some(user_sk) = self.user_signing_key.clone() else {
+                    return json!({
+                        "ok": false,
+                        "error": "No user root signing key is loaded in this browser session (required to delete account)"
+                    });
+                };
+                let now_unix_ms = req
+                    .get("timestamp_unix_ms")
+                    .or_else(|| req.get("now_unix_ms"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let node_nonce_b64 = req.get("node_nonce_b64").and_then(Value::as_str);
+                let node_auth_proto_b64 =
+                    match self.build_operator_node_auth_b64(now_unix_ms, node_nonce_b64) {
+                        Ok(a) => a,
+                        Err(e) => return json!({ "ok": false, "error": e }),
+                    };
+                let delete_nonce: Vec<u8> = if let Some(nb) = req
+                    .get("delete_nonce_b64")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    match Self::decode_b64_bytes(nb, "delete_nonce_b64") {
+                        Ok(v) => v,
+                        Err(e) => return json!({ "ok": false, "error": e }),
+                    }
+                } else {
+                    let mut arr = [0u8; 16];
+                    self.deterministic_entropy(b"sshcast-wasm-del-acct-v1", &mut arr);
+                    arr.to_vec()
+                };
+                let user_pk = user_sk.public_key_bytes();
+                let transcript =
+                    canonical_delete_account_bytes(&user_pk, now_unix_ms, &delete_nonce);
+                let user_sig = user_sk.sign(&transcript);
+                json!({
+                    "ok": true,
+                    "node_auth_proto_b64": node_auth_proto_b64,
+                    "timestamp_unix_ms": now_unix_ms,
+                    "nonce_b64": STANDARD.encode(&delete_nonce),
+                    "user_signature_b64": STANDARD.encode(&user_sig),
+                })
+            }
             "build_status_frame" => {
                 let last_input_epoch_ms = req
                     .get("last_input_epoch_ms")
@@ -1733,16 +1862,72 @@ impl WasmWorkstationEngine {
                     .get("force_active")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let os = req
-                    .get("os")
+                let report_presence = req
+                    .get("report_presence")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let os = if report_presence {
+                    req.get("os")
+                        .and_then(Value::as_str)
+                        .unwrap_or("browser-wasm")
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                let effective_last_input = if report_presence {
+                    last_input_epoch_ms
+                } else {
+                    0
+                };
+                let Some(ref bundle) = self.bundle else {
+                    return json!({
+                        "ok": false,
+                        "error": "No enrollment bundle configured in WASM engine"
+                    });
+                };
+                let (_, identities_key) = match self.resolve_e2ee_keys() {
+                    Ok(k) => k,
+                    Err(e) => return json!({ "ok": false, "error": e }),
+                };
+                let keys = self.public_keys();
+                let key_tags: Vec<Vec<u8>> = keys
+                    .iter()
+                    .map(|k| derive_key_routing_tag(&identities_key, &k.key_blob).to_vec())
+                    .collect();
+                let payload = PublicKeyListPayload { keys };
+                let aad = identities_aad(&bundle.grant.user_pubkey, &bundle.grant.node_id);
+                let mut nonce = [0u8; AEAD_NONCE_LEN];
+                if let Some(nb) = req
+                    .get("nonce_b64")
                     .and_then(Value::as_str)
-                    .unwrap_or("browser-wasm")
-                    .to_string();
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if let Ok(raw) = Self::decode_b64_bytes(nb, "nonce_b64") {
+                        if raw.len() == AEAD_NONCE_LEN {
+                            nonce.copy_from_slice(&raw);
+                        } else {
+                            self.deterministic_entropy(b"sshcast-wasm-status-nonce-v3", &mut nonce);
+                        }
+                    } else {
+                        self.deterministic_entropy(b"sshcast-wasm-status-nonce-v3", &mut nonce);
+                    }
+                } else {
+                    self.deterministic_entropy(b"sshcast-wasm-status-nonce-v3", &mut nonce);
+                }
+                let encrypted_keys = seal_symmetric_envelope_with_nonce(
+                    &identities_key,
+                    &aad,
+                    &payload.encode_to_vec(),
+                    &nonce,
+                );
                 let status = WorkstationStatus {
-                    last_input_epoch_ms,
-                    keys: self.public_keys(),
+                    last_input_epoch_ms: effective_last_input,
+                    keys: Vec::new(),
                     os,
                     force_active,
+                    key_tags,
+                    encrypted_keys: Some(encrypted_keys),
+                    keys_updated_at_unix_ms: last_input_epoch_ms,
                 };
                 let msg = ClientStreamMessage {
                     payload: Some(client_stream_message::Payload::Status(status)),
@@ -1806,28 +1991,59 @@ impl WasmWorkstationEngine {
                         })
                     }
                     Some(server_stream_message::Payload::ZellijHostList(list)) => {
-                        let hosts: Vec<Value> = list
-                            .hosts
-                            .into_iter()
-                            .map(|h| {
-                                let sessions: Vec<Value> = h
-                                    .sessions
-                                    .into_iter()
-                                    .map(|s| {
-                                        json!({
-                                            "name": s.name,
-                                            "created_info": s.created_info,
-                                            "exited": s.exited,
-                                        })
+                        let enc_kp_opt = self.resolve_e2ee_keys().ok().map(|(kp, _)| kp);
+                        let user_pk_opt = self
+                            .bundle
+                            .as_ref()
+                            .map(|b| b.grant.user_pubkey.clone());
+                        let mut hosts: Vec<Value> = Vec::new();
+                        for h in list.hosts {
+                            let (Some(ref enc_kp), Some(ref expected_pk)) =
+                                (&enc_kp_opt, &user_pk_opt)
+                            else {
+                                continue;
+                            };
+                            if verify_relay_zellij_status(&h, now_unix_sec).is_err() {
+                                continue;
+                            }
+                            let Some(ref grant) = h.relay_grant else {
+                                continue;
+                            };
+                            if grant.user_pubkey != *expected_pk {
+                                continue;
+                            }
+                            let Some(ref env) = h.encrypted_status else {
+                                continue;
+                            };
+                            let aad = zellij_status_aad(
+                                &h.node_id,
+                                &grant.user_pubkey,
+                                h.updated_at_unix_ms,
+                            );
+                            let Ok(pt) = enc_kp.open_hybrid_envelope(env, &aad) else {
+                                continue;
+                            };
+                            let Ok(payload) = RelayZellijStatusPayload::decode(pt.as_slice())
+                            else {
+                                continue;
+                            };
+                            let sessions: Vec<Value> = payload
+                                .sessions
+                                .into_iter()
+                                .map(|s| {
+                                    json!({
+                                        "name": s.name,
+                                        "created_info": s.created_info,
+                                        "exited": s.exited,
                                     })
-                                    .collect();
-                                json!({
-                                    "node_id": h.node_id,
-                                    "zellij_enabled": h.zellij_enabled,
-                                    "sessions": sessions,
                                 })
-                            })
-                            .collect();
+                                .collect();
+                            hosts.push(json!({
+                                "node_id": h.node_id,
+                                "zellij_enabled": payload.zellij_enabled,
+                                "sessions": sessions,
+                            }));
+                        }
                         json!({
                             "ok": true,
                             "frame_type": "zellij_host_list",
@@ -1853,30 +2069,14 @@ impl WasmWorkstationEngine {
                         };
                         let ack_frame_b64 = STANDARD.encode(ack_msg.encode_to_vec());
 
-                        // Verify end-to-end relay grant + signature + user pubkey match
-                        if let Err(e) = verify_sign_request(&sign_req, now_unix_sec) {
-                            let deny = ClientStreamMessage {
-                                payload: Some(client_stream_message::Payload::SignResponse(
-                                    SignResponse {
-                                        request_id: sign_req.request_id.clone(),
-                                        approved: false,
-                                        signature_blob: Vec::new(),
-                                        error_message: format!("End-to-end verification failed: {e}"),
-                                        handled_by_node_id: self
-                                            .bundle
-                                            .as_ref()
-                                            .map(|b| b.grant.node_id.clone())
-                                            .unwrap_or_default(),
-                                    },
-                                )),
-                            };
+                        // Verify v3 E2EE relay grant + signature + user pubkey match
+                        if let Err(e) = verify_sign_request_e2ee(&sign_req, now_unix_sec) {
                             return json!({
                                 "ok": true,
                                 "frame_type": "sign_request_invalid",
                                 "request_id": sign_req.request_id,
                                 "error": e.to_string(),
                                 "ack_frame_b64": ack_frame_b64,
-                                "deny_frame_b64": STANDARD.encode(deny.encode_to_vec()),
                             });
                         }
 
@@ -1887,33 +2087,105 @@ impl WasmWorkstationEngine {
                                 .map(|g| g.user_pubkey.as_slice())
                                 .unwrap_or(&[]);
                             if relay_user_pk != bundle.grant.user_pubkey.as_slice() {
-                                let deny = ClientStreamMessage {
-                                    payload: Some(client_stream_message::Payload::SignResponse(
-                                        SignResponse {
-                                            request_id: sign_req.request_id.clone(),
-                                            approved: false,
-                                            signature_blob: Vec::new(),
-                                            error_message: "Relay user_pubkey mismatch".to_string(),
-                                            handled_by_node_id: bundle.grant.node_id.clone(),
-                                        },
-                                    )),
-                                };
                                 return json!({
                                     "ok": true,
                                     "frame_type": "sign_request_invalid",
                                     "request_id": sign_req.request_id,
                                     "error": "Relay user_pubkey does not match client bundle user_pubkey",
                                     "ack_frame_b64": ack_frame_b64,
-                                    "deny_frame_b64": STANDARD.encode(deny.encode_to_vec()),
                                 });
                             }
                         }
 
+                        let (enc_kp, identities_key) = match self.resolve_e2ee_keys() {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return json!({
+                                    "ok": true,
+                                    "frame_type": "sign_request_invalid",
+                                    "request_id": sign_req.request_id,
+                                    "error": e,
+                                    "ack_frame_b64": ack_frame_b64,
+                                });
+                            }
+                        };
+                        let relay_grant = sign_req.relay_grant.as_ref().expect("verified relay_grant");
+                        let env = sign_req.encrypted_payload.as_ref().expect("verified envelope");
+                        let req_aad = sign_request_aad(
+                            &sign_req.request_id,
+                            sign_req.timestamp_unix_ms,
+                            &relay_grant.node_id,
+                            &relay_grant.user_pubkey,
+                            &sign_req.key_tag,
+                        );
+                        let pt_bytes = match enc_kp.open_hybrid_envelope(env, &req_aad) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return json!({
+                                    "ok": true,
+                                    "frame_type": "sign_request_invalid",
+                                    "request_id": sign_req.request_id,
+                                    "error": format!("E2EE decryption failed: {e}"),
+                                    "ack_frame_b64": ack_frame_b64,
+                                });
+                            }
+                        };
+                        let payload = match SignRequestPayload::decode(pt_bytes.as_slice()) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return json!({
+                                    "ok": true,
+                                    "frame_type": "sign_request_invalid",
+                                    "request_id": sign_req.request_id,
+                                    "error": format!("Invalid SignRequestPayload: {e}"),
+                                    "ack_frame_b64": ack_frame_b64,
+                                });
+                            }
+                        };
+                        if derive_key_routing_tag(&identities_key, &payload.key_blob).as_slice()
+                            != sign_req.key_tag.as_slice()
+                        {
+                            return json!({
+                                "ok": true,
+                                "frame_type": "sign_request_invalid",
+                                "request_id": sign_req.request_id,
+                                "error": "key_tag does not match decrypted key_blob",
+                                "ack_frame_b64": ack_frame_b64,
+                            });
+                        }
+                        if let Some(ref pc) = payload.process_context {
+                            if pc.hostname != relay_grant.node_id {
+                                return json!({
+                                    "ok": true,
+                                    "frame_type": "sign_request_invalid",
+                                    "request_id": sign_req.request_id,
+                                    "error": "decrypted hostname does not match relay grant node_id",
+                                    "ack_frame_b64": ack_frame_b64,
+                                });
+                            }
+                        }
+
+                        let reply_kem_pk = payload.relay_reply_kem_pubkey.clone();
+                        let decrypted_req = SignRequest {
+                            request_id: sign_req.request_id.clone(),
+                            timestamp_unix_ms: sign_req.timestamp_unix_ms,
+                            key_blob: payload.key_blob,
+                            data: payload.data,
+                            flags: payload.flags,
+                            process_context: payload.process_context,
+                            ssh_auth_context: payload.ssh_auth_context,
+                            relay_grant: sign_req.relay_grant.clone(),
+                            relay_signature: sign_req.relay_signature.clone(),
+                            auth: None,
+                            key_tag: sign_req.key_tag.clone(),
+                            encrypted_payload: None,
+                        };
+
                         // Reuse the exact native `PromptDetails::from_request` and `policy.rs` logic!
                         let known_pks = self.public_keys();
-                        let prompt_details = PromptDetails::from_request(&sign_req, &known_pks);
+                        let prompt_details = PromptDetails::from_request(&decrypted_req, &known_pks);
 
-                        let pc = sign_req.process_context.as_ref();
+                        let pc = decrypted_req.process_context.as_ref();
                         let ancestors: Vec<WasmAncestorInfo> = pc
                             .map(|p| {
                                 p.ancestors
@@ -1927,20 +2199,20 @@ impl WasmWorkstationEngine {
                             })
                             .unwrap_or_default();
 
-                        let parsed_ssh = sign_req
+                        let parsed_ssh = decrypted_req
                             .ssh_auth_context
                             .clone()
-                            .unwrap_or_else(|| parse_ssh_auth_context(&sign_req.data));
-                        let pk_info = parse_public_key_blob(sign_req.key_blob.clone(), "");
+                            .unwrap_or_else(|| parse_ssh_auth_context(&decrypted_req.data));
+                        let pk_info = parse_public_key_blob(decrypted_req.key_blob.clone(), "");
                         let key_fingerprint = pk_info.fingerprint_sha256;
                         let matching_key = self
                             .keys
                             .iter()
-                            .find(|k| k.key_blob() == sign_req.key_blob.as_slice());
+                            .find(|k| k.key_blob() == decrypted_req.key_blob.as_slice());
 
                         let info = WasmSignRequestInfo {
                             request_id: prompt_details.request_id,
-                            timestamp_unix_ms: sign_req.timestamp_unix_ms,
+                            timestamp_unix_ms: decrypted_req.timestamp_unix_ms,
                             verified_node_id: prompt_details.verified_host.clone(),
                             hostname: pc
                                 .map(|p| p.hostname.clone())
@@ -1968,7 +2240,7 @@ impl WasmWorkstationEngine {
                         };
 
                         self.pending_requests
-                            .insert(sign_req.request_id.clone(), sign_req);
+                            .insert(decrypted_req.request_id.clone(), (decrypted_req, reply_kem_pk));
 
                         json!({
                             "ok": true,
@@ -1993,27 +2265,101 @@ impl WasmWorkstationEngine {
                     .get("approved")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let Some(sign_req) = self.pending_requests.remove(&request_id) else {
+                let Some((sign_req, reply_kem_pk)) = self.pending_requests.remove(&request_id)
+                else {
                     return json!({
                         "ok": false,
                         "error": format!("SignRequest {request_id:?} is no longer pending")
                     });
                 };
-                let handled_by_node_id = self
-                    .bundle
+                let Some(bundle) = self.bundle.clone() else {
+                    return json!({
+                        "ok": false,
+                        "error": "No enrollment bundle configured in WASM engine"
+                    });
+                };
+                let handled_by_node_id = bundle.grant.node_id.clone();
+                let relay_node_id = sign_req
+                    .relay_grant
                     .as_ref()
-                    .map(|b| b.grant.node_id.clone())
-                    .unwrap_or_default();
+                    .map(|g| g.node_id.as_str())
+                    .unwrap_or("");
+
+                let (mut eph_p384_seed, mut mlkem_m, mut nonce) =
+                    (Zeroizing::new([0u8; 48]), Zeroizing::new([0u8; 32]), [0u8; AEAD_NONCE_LEN]);
+                let provided_entropy = (
+                    req.get("eph_p384_seed_b64").and_then(Value::as_str),
+                    req.get("mlkem_m_b64").and_then(Value::as_str),
+                    req.get("nonce_b64").and_then(Value::as_str),
+                );
+                let mut used_provided = false;
+                if let (Some(p_b64), Some(m_b64), Some(n_b64)) = provided_entropy {
+                    if let (Ok(pv), Ok(mv), Ok(nv)) = (
+                        Self::decode_b64_bytes(p_b64, "eph_p384_seed_b64"),
+                        Self::decode_b64_bytes(m_b64, "mlkem_m_b64"),
+                        Self::decode_b64_bytes(n_b64, "nonce_b64"),
+                    ) {
+                        if pv.len() == 48 && mv.len() == 32 && nv.len() == AEAD_NONCE_LEN {
+                            eph_p384_seed.copy_from_slice(&pv);
+                            mlkem_m.copy_from_slice(&mv);
+                            nonce.copy_from_slice(&nv);
+                            used_provided = true;
+                        }
+                    }
+                }
+                if !used_provided {
+                    self.deterministic_entropy(b"sshcast-wasm-resp-p384-v3", &mut *eph_p384_seed);
+                    self.deterministic_entropy(b"sshcast-wasm-resp-mlkem-v3", &mut *mlkem_m);
+                    self.deterministic_entropy(b"sshcast-wasm-resp-nonce-v3", &mut nonce);
+                }
+
+                let make_sealed_resp = |app: bool, sig_blob: Vec<u8>, err_msg: String| -> Result<ClientStreamMessage, String> {
+                    let payload = SignResponsePayload {
+                        approved: app,
+                        signature_blob: sig_blob,
+                        error_message: err_msg,
+                        handled_by_node_id: handled_by_node_id.clone(),
+                    };
+                    let aad = sign_response_aad(
+                        &request_id,
+                        relay_node_id,
+                        &handled_by_node_id,
+                        &bundle.grant.user_pubkey,
+                    );
+                    let env = seal_hybrid_envelope_with_entropy(
+                        &reply_kem_pk,
+                        &aad,
+                        &payload.encode_to_vec(),
+                        &eph_p384_seed,
+                        &mlkem_m,
+                        &nonce,
+                    )
+                    .map_err(|e| format!("Failed to encrypt SignResponse: {e}"))?;
+                    let mut resp = SignResponse {
+                        request_id: request_id.clone(),
+                        approved: false,
+                        signature_blob: Vec::new(),
+                        error_message: String::new(),
+                        handled_by_node_id: handled_by_node_id.clone(),
+                        encrypted_payload: Some(env),
+                        client_grant: Some(bundle.grant.clone()),
+                        client_signature: Vec::new(),
+                    };
+                    sign_sign_response(&mut resp, &bundle.node_signing_key)
+                        .map_err(|e| format!("Failed to sign SignResponse: {e}"))?;
+                    Ok(ClientStreamMessage {
+                        payload: Some(client_stream_message::Payload::SignResponse(resp)),
+                    })
+                };
 
                 if !approved {
-                    let resp_msg = ClientStreamMessage {
-                        payload: Some(client_stream_message::Payload::SignResponse(SignResponse {
-                            request_id,
-                            approved: false,
-                            signature_blob: Vec::new(),
-                            error_message: "Denied by user in browser workstation".to_string(),
-                            handled_by_node_id,
-                        })),
+                    let resp_msg = match make_sealed_resp(
+                        false,
+                        Vec::new(),
+                        "Denied by user in browser workstation".to_string(),
+                    ) {
+                        Ok(m) => m,
+                        Err(e) => return json!({ "ok": false, "error": e }),
                     };
                     return json!({
                         "ok": true,
@@ -2027,15 +2373,13 @@ impl WasmWorkstationEngine {
                     .iter()
                     .find(|k| k.key_blob() == sign_req.key_blob.as_slice())
                 else {
-                    let resp_msg = ClientStreamMessage {
-                        payload: Some(client_stream_message::Payload::SignResponse(SignResponse {
-                            request_id,
-                            approved: false,
-                            signature_blob: Vec::new(),
-                            error_message: "Requested SSH key is not loaded in browser workstation"
-                                .to_string(),
-                            handled_by_node_id,
-                        })),
+                    let resp_msg = match make_sealed_resp(
+                        false,
+                        Vec::new(),
+                        "Requested SSH key is not loaded in browser workstation".to_string(),
+                    ) {
+                        Ok(m) => m,
+                        Err(e) => return json!({ "ok": false, "error": e }),
                     };
                     return json!({
                         "ok": false,
@@ -2053,14 +2397,9 @@ impl WasmWorkstationEngine {
                         })
                     }
                 };
-                let resp_msg = ClientStreamMessage {
-                    payload: Some(client_stream_message::Payload::SignResponse(SignResponse {
-                        request_id,
-                        approved: true,
-                        signature_blob: signature_blob.clone(),
-                        error_message: String::new(),
-                        handled_by_node_id,
-                    })),
+                let resp_msg = match make_sealed_resp(true, signature_blob.clone(), String::new()) {
+                    Ok(m) => m,
+                    Err(e) => return json!({ "ok": false, "error": e }),
                 };
                 json!({
                     "ok": true,
@@ -2167,37 +2506,141 @@ mod tests {
     use super::*;
     use sshcast_proto::crypto::{
         derive_user_id, sign_node_grant, sign_sign_request, verify_node_auth,
-        DEFAULT_MAX_CLOCK_SKEW_MS,
+        verify_sign_response, verify_signature_bytes, DEFAULT_MAX_CLOCK_SKEW_MS,
     };
+    use sshcast_proto::e2ee::open_symmetric_envelope;
     use sshcast_proto::v1::{NodeGrant, ProcessAncestor, ProcessContext};
+
+    fn make_v3_node_grant(
+        user_sk: &IdentitySigningKey,
+        node_sk: &IdentitySigningKey,
+        node_id: &str,
+        role: NodeRole,
+        issued_at_unix_sec: u64,
+        user_cert: Option<sshcast_proto::v1::UserCert>,
+    ) -> NodeGrant {
+        let user_pk = user_sk.public_key_bytes();
+        let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
+        let mut grant = NodeGrant {
+            user_id: derive_user_id(&user_pk),
+            user_pubkey: user_pk,
+            node_id: node_id.to_string(),
+            role: role as i32,
+            node_pubkey: node_sk.public_key_bytes(),
+            issued_at_unix_sec,
+            expires_at_unix_sec: 0,
+            user_signature: Vec::new(),
+            user_cert,
+            user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
+        };
+        sign_node_grant(&mut grant, user_sk);
+        grant
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_sealed_sign_request(
+        request_id: &str,
+        timestamp_unix_ms: u64,
+        key_blob: Vec<u8>,
+        data: Vec<u8>,
+        flags: u32,
+        process_context: Option<ProcessContext>,
+        ssh_auth_context: Option<sshcast_proto::v1::SshAuthContext>,
+        relay_grant: NodeGrant,
+        relay_sk: &IdentitySigningKey,
+        user_sk: &IdentitySigningKey,
+        reply_kp: &HybridKemKeypair,
+        seed_tag: u8,
+    ) -> SignRequest {
+        let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
+        let key_tag = derive_key_routing_tag(&e2ee.identities_key, &key_blob).to_vec();
+        let payload = SignRequestPayload {
+            key_blob,
+            data,
+            flags,
+            process_context,
+            ssh_auth_context,
+            relay_reply_kem_pubkey: reply_kp.public_key_bytes(),
+        };
+        let aad = sign_request_aad(
+            request_id,
+            timestamp_unix_ms,
+            &relay_grant.node_id,
+            &relay_grant.user_pubkey,
+            &key_tag,
+        );
+        let env = seal_hybrid_envelope_with_entropy(
+            e2ee.user_enc_keypair.public_key_slice(),
+            &aad,
+            &payload.encode_to_vec(),
+            &[seed_tag; 48],
+            &[seed_tag.wrapping_add(1); 32],
+            &[seed_tag.wrapping_add(2); 12],
+        )
+        .unwrap();
+        let mut req = SignRequest {
+            request_id: request_id.to_string(),
+            timestamp_unix_ms,
+            key_blob: Vec::new(),
+            data: Vec::new(),
+            flags: 0,
+            process_context: None,
+            ssh_auth_context: None,
+            relay_grant: Some(relay_grant),
+            relay_signature: Vec::new(),
+            auth: None,
+            key_tag,
+            encrypted_payload: Some(env),
+        };
+        sign_sign_request(&mut req, relay_sk).unwrap();
+        req
+    }
+
+    fn open_verified_sign_response(
+        sr: &SignResponse,
+        request_id: &str,
+        relay_node_id: &str,
+        client_node_id: &str,
+        user_pubkey: &[u8],
+        reply_kp: &HybridKemKeypair,
+        now_unix_sec: u64,
+    ) -> SignResponsePayload {
+        verify_sign_response(sr, now_unix_sec).unwrap();
+        assert!(!sr.approved);
+        assert!(sr.signature_blob.is_empty());
+        assert!(sr.error_message.is_empty());
+        let env = sr.encrypted_payload.as_ref().unwrap();
+        let aad = sign_response_aad(request_id, relay_node_id, client_node_id, user_pubkey);
+        let pt = reply_kp.open_hybrid_envelope(env, &aad).unwrap();
+        SignResponsePayload::decode(pt.as_slice()).unwrap()
+    }
 
     #[test]
     fn test_wasm_workstation_engine_shares_native_prompt_and_policy() {
         let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x51; 48]);
         let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x52; 48]);
         let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x53; 48]);
+        let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
         let ssh_key = LoadedSshKey::from_ed25519_signing_key(
             ed25519_dalek::SigningKey::from_bytes(&[0x66; 32]),
             "browser@chrome",
         );
 
-        let mut client_grant = NodeGrant {
-            user_id: derive_user_id(&user_sk.public_key_bytes()),
-            user_pubkey: user_sk.public_key_bytes(),
-            node_id: "chrome-workstation".to_string(),
-            role: NodeRole::Client as i32,
-            node_pubkey: client_sk.public_key_bytes(),
-            issued_at_unix_sec: 1_700_000_000,
-            expires_at_unix_sec: 0,
-            user_signature: Vec::new(),
-            user_cert: None,
-        };
-        sign_node_grant(&mut client_grant, &user_sk);
+        let client_grant = make_v3_node_grant(
+            &user_sk,
+            &client_sk,
+            "chrome-workstation",
+            NodeRole::Client,
+            1_700_000_000,
+            None,
+        );
 
-        let bundle = EnrollmentBundle::new(
+        let bundle = EnrollmentBundle::new_with_e2ee(
             vec!["https://coord.example.com:8443".to_string()],
             client_sk,
             client_grant,
+            Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key)),
+            Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed)),
         );
         let bundle_token = format!(
             "{}.rk_{}",
@@ -2241,28 +2684,25 @@ mod tests {
         )
         .unwrap();
 
-        let mut relay_grant = NodeGrant {
-            user_id: derive_user_id(&user_sk.public_key_bytes()),
-            user_pubkey: user_sk.public_key_bytes(),
-            node_id: "bastion.infra.local".to_string(),
-            role: NodeRole::Relay as i32,
-            node_pubkey: relay_sk.public_key_bytes(),
-            issued_at_unix_sec: 1_700_000_000,
-            expires_at_unix_sec: 0,
-            user_signature: Vec::new(),
-            user_cert: None,
-        };
-        sign_node_grant(&mut relay_grant, &user_sk);
+        let relay_grant = make_v3_node_grant(
+            &user_sk,
+            &relay_sk,
+            "bastion.infra.local",
+            NodeRole::Relay,
+            1_700_000_000,
+            None,
+        );
 
         // Verify ssh inside bash + sshd-session keeps primary_tool="ssh" and primary_cmdline="ssh target.internal"
         let challenge = b"browser-wasm-sign-challenge";
-        let mut sign_req = SignRequest {
-            request_id: "req-wasm-1".to_string(),
-            timestamp_unix_ms: 1_750_000_000_000,
-            key_blob: ssh_key.key_blob().to_vec(),
-            data: challenge.to_vec(),
-            flags: 0,
-            process_context: Some(ProcessContext {
+        let reply_kp = HybridKemKeypair::from_seed_32(&[0xa1; 32]);
+        let sign_req = build_sealed_sign_request(
+            "req-wasm-1",
+            1_750_000_000_000,
+            ssh_key.key_blob().to_vec(),
+            challenge.to_vec(),
+            0,
+            Some(ProcessContext {
                 hostname: "bastion.infra.local".to_string(),
                 uid: 1000,
                 pid: 9001,
@@ -2282,12 +2722,13 @@ mod tests {
                     },
                 ],
             }),
-            ssh_auth_context: None,
-            relay_grant: Some(relay_grant),
-            relay_signature: Vec::new(),
-            auth: None,
-        };
-        sign_sign_request(&mut sign_req, &relay_sk).unwrap();
+            None,
+            relay_grant,
+            &relay_sk,
+            &user_sk,
+            &reply_kp,
+            0x11,
+        );
 
         let srv_frame = ServerStreamMessage {
             payload: Some(server_stream_message::Payload::SignRequest(sign_req)),
@@ -2314,9 +2755,18 @@ mod tests {
         let Some(client_stream_message::Payload::SignResponse(sr)) = resp_msg.payload else {
             panic!("expected SignResponse payload");
         };
-        assert!(sr.approved);
+        let sr_payload = open_verified_sign_response(
+            &sr,
+            "req-wasm-1",
+            "bastion.infra.local",
+            "chrome-workstation",
+            &user_sk.public_key_bytes(),
+            &reply_kp,
+            1_750_000_000,
+        );
+        assert!(sr_payload.approved);
         ssh_key
-            .verify_ssh_signature_blob(challenge, &sr.signature_blob)
+            .verify_ssh_signature_blob(challenge, &sr_payload.signature_blob)
             .unwrap();
     }
 
@@ -2324,7 +2774,7 @@ mod tests {
     fn test_wasm_expired_user_cert_renewal_roundtrip() {
         use sshcast_proto::bundle::encode_user_cert_token;
         use sshcast_proto::crypto::{derive_user_id, sign_user_cert, verify_node_auth};
-        use sshcast_proto::v1::{NodeGrant, UserCert};
+        use sshcast_proto::v1::UserCert;
 
         let op_sk = IdentitySigningKey::from_v2_master_seed(&[0x71; 48]);
         let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x72; 48]);
@@ -2341,18 +2791,14 @@ mod tests {
         };
         sign_user_cert(&mut expired_cert, &op_sk);
 
-        let mut grant = NodeGrant {
-            user_id: derive_user_id(&user_pk),
-            user_pubkey: user_pk.clone(),
-            node_id: "browser-laptop".to_string(),
-            role: NodeRole::Client as i32,
-            node_pubkey: client_sk.public_key_bytes(),
-            issued_at_unix_sec: 1_700_000_000,
-            expires_at_unix_sec: 0,
-            user_signature: Vec::new(),
-            user_cert: Some(expired_cert),
-        };
-        sign_node_grant(&mut grant, &user_sk);
+        let grant = make_v3_node_grant(
+            &user_sk,
+            &client_sk,
+            "browser-laptop",
+            NodeRole::Client,
+            1_700_000_000,
+            Some(expired_cert),
+        );
 
         let bundle = EnrollmentBundle::new(vec!["sshcast.net".to_string()], client_sk, grant);
         let bundle_str = bundle.encode().unwrap();
@@ -2722,23 +3168,22 @@ mod tests {
         };
         sign_user_cert(&mut cert, &op_sk);
 
-        let mut client_grant = NodeGrant {
-            user_id: derive_user_id(&user_pk),
-            user_pubkey: user_pk.clone(),
-            node_id: "persistent-browser".to_string(),
-            role: NodeRole::Client as i32,
-            node_pubkey: client_sk.public_key_bytes(),
-            issued_at_unix_sec: now_sec - 60,
-            expires_at_unix_sec: 0,
-            user_signature: Vec::new(),
-            user_cert: Some(cert),
-        };
-        sign_node_grant(&mut client_grant, &user_sk);
+        let client_grant = make_v3_node_grant(
+            &user_sk,
+            &client_sk,
+            "persistent-browser",
+            NodeRole::Client,
+            now_sec - 60,
+            Some(cert),
+        );
+        let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
 
-        let bundle = EnrollmentBundle::new(
+        let bundle = EnrollmentBundle::new_with_e2ee(
             vec!["https://c1.sshcast.net".to_string()],
             client_sk,
             client_grant,
+            Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key)),
+            Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed)),
         );
         let bundle_with_rk = format!(
             "{}.rk_{}",
@@ -2855,28 +3300,25 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
         }));
         assert_eq!(minted["ok"], Value::Bool(true));
 
-        // Restored RSA key can verify & sign an incoming SignRequest (SHA-256 flags = 2)
-        let mut relay_grant = NodeGrant {
-            user_id: derive_user_id(&user_pk),
-            user_pubkey: user_pk.clone(),
-            node_id: "bastion.after.reload".to_string(),
-            role: NodeRole::Relay as i32,
-            node_pubkey: relay_sk.public_key_bytes(),
-            issued_at_unix_sec: now_sec - 60,
-            expires_at_unix_sec: 0,
-            user_signature: Vec::new(),
-            user_cert: None,
-        };
-        sign_node_grant(&mut relay_grant, &user_sk);
+        // Restored RSA key can verify & sign an incoming v3 E2EE SignRequest (SHA-256 flags = 2)
+        let relay_grant = make_v3_node_grant(
+            &user_sk,
+            &relay_sk,
+            "bastion.after.reload",
+            NodeRole::Relay,
+            now_sec - 60,
+            None,
+        );
 
         let challenge = b"rsa-after-reload-challenge";
-        let mut sign_req = SignRequest {
-            request_id: "req-rsa-reload-1".to_string(),
-            timestamp_unix_ms: now_sec * 1000,
-            key_blob: rsa_loaded.key_blob().to_vec(),
-            data: challenge.to_vec(),
-            flags: 2,
-            process_context: Some(ProcessContext {
+        let rsa_reply_kp = HybridKemKeypair::from_seed_32(&[0xa2; 32]);
+        let sign_req = build_sealed_sign_request(
+            "req-rsa-reload-1",
+            now_sec * 1000,
+            rsa_loaded.key_blob().to_vec(),
+            challenge.to_vec(),
+            2,
+            Some(ProcessContext {
                 hostname: "bastion.after.reload".to_string(),
                 uid: 1000,
                 pid: 4242,
@@ -2885,12 +3327,13 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
                 cwd: "/home/user".to_string(),
                 ancestors: Vec::new(),
             }),
-            ssh_auth_context: None,
-            relay_grant: Some(relay_grant),
-            relay_signature: Vec::new(),
-            auth: None,
-        };
-        sign_sign_request(&mut sign_req, &relay_sk).unwrap();
+            None,
+            relay_grant,
+            &relay_sk,
+            &user_sk,
+            &rsa_reply_kp,
+            0x21,
+        );
         let srv_frame = ServerStreamMessage {
             payload: Some(server_stream_message::Payload::SignRequest(sign_req)),
         };
@@ -2913,32 +3356,38 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
         let Some(client_stream_message::Payload::SignResponse(sr)) = resp_msg.payload else {
             panic!("expected SignResponse");
         };
-        assert!(sr.approved);
+        let sr_payload = open_verified_sign_response(
+            &sr,
+            "req-rsa-reload-1",
+            "bastion.after.reload",
+            "persistent-browser",
+            &user_pk,
+            &rsa_reply_kp,
+            now_sec,
+        );
+        assert!(sr_payload.approved);
         rsa_loaded
-            .verify_ssh_signature_blob(challenge, &sr.signature_blob)
+            .verify_ssh_signature_blob(challenge, &sr_payload.signature_blob)
             .unwrap();
 
-        // Restored default P-384 key can also verify & sign an incoming SignRequest
-        let mut relay_grant2 = NodeGrant {
-            user_id: derive_user_id(&user_pk),
-            user_pubkey: user_pk,
-            node_id: "bastion.after.reload".to_string(),
-            role: NodeRole::Relay as i32,
-            node_pubkey: relay_sk.public_key_bytes(),
-            issued_at_unix_sec: now_sec - 60,
-            expires_at_unix_sec: 0,
-            user_signature: Vec::new(),
-            user_cert: None,
-        };
-        sign_node_grant(&mut relay_grant2, &user_sk);
+        // Restored default P-384 key can also verify & sign an incoming v3 E2EE SignRequest
+        let relay_grant2 = make_v3_node_grant(
+            &user_sk,
+            &relay_sk,
+            "bastion.after.reload",
+            NodeRole::Relay,
+            now_sec - 60,
+            None,
+        );
         let p384_challenge = b"p384-after-reload-challenge";
-        let mut p384_sign_req = SignRequest {
-            request_id: "req-p384-reload-1".to_string(),
-            timestamp_unix_ms: now_sec * 1000,
-            key_blob: p384_loaded.key_blob().to_vec(),
-            data: p384_challenge.to_vec(),
-            flags: 0,
-            process_context: Some(ProcessContext {
+        let p384_reply_kp = HybridKemKeypair::from_seed_32(&[0xa3; 32]);
+        let p384_sign_req = build_sealed_sign_request(
+            "req-p384-reload-1",
+            now_sec * 1000,
+            p384_loaded.key_blob().to_vec(),
+            p384_challenge.to_vec(),
+            0,
+            Some(ProcessContext {
                 hostname: "bastion.after.reload".to_string(),
                 uid: 1000,
                 pid: 4243,
@@ -2947,12 +3396,13 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
                 cwd: "/home/user".to_string(),
                 ancestors: Vec::new(),
             }),
-            ssh_auth_context: None,
-            relay_grant: Some(relay_grant2),
-            relay_signature: Vec::new(),
-            auth: None,
-        };
-        sign_sign_request(&mut p384_sign_req, &relay_sk).unwrap();
+            None,
+            relay_grant2,
+            &relay_sk,
+            &user_sk,
+            &p384_reply_kp,
+            0x31,
+        );
         let p384_srv_frame = ServerStreamMessage {
             payload: Some(server_stream_message::Payload::SignRequest(p384_sign_req)),
         };
@@ -2976,9 +3426,18 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
         let Some(client_stream_message::Payload::SignResponse(sr2)) = p384_resp_msg.payload else {
             panic!("expected SignResponse for P-384");
         };
-        assert!(sr2.approved);
+        let sr2_payload = open_verified_sign_response(
+            &sr2,
+            "req-p384-reload-1",
+            "bastion.after.reload",
+            "persistent-browser",
+            &user_pk,
+            &p384_reply_kp,
+            now_sec,
+        );
+        assert!(sr2_payload.approved);
         p384_loaded
-            .verify_ssh_signature_blob(p384_challenge, &sr2.signature_blob)
+            .verify_ssh_signature_blob(p384_challenge, &sr2_payload.signature_blob)
             .unwrap();
     }
 
@@ -3003,18 +3462,14 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
         };
         sign_user_cert(&mut expired_cert, &op_sk);
 
-        let mut grant = NodeGrant {
-            user_id: derive_user_id(&user_pk),
-            user_pubkey: user_pk.clone(),
-            node_id: "edge-node".to_string(),
-            role: NodeRole::Client as i32,
-            node_pubkey: client_sk.public_key_bytes(),
-            issued_at_unix_sec: 1_700_000_000,
-            expires_at_unix_sec: 0,
-            user_signature: Vec::new(),
-            user_cert: Some(expired_cert),
-        };
-        sign_node_grant(&mut grant, &user_sk);
+        let grant = make_v3_node_grant(
+            &user_sk,
+            &client_sk,
+            "edge-node",
+            NodeRole::Client,
+            1_700_000_000,
+            Some(expired_cert),
+        );
         let bundle_str = EnrollmentBundle::new(
             vec!["https://c1.sshcast.net".to_string()],
             client_sk,
@@ -3129,22 +3584,21 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
         let user_pk = user_sk.public_key_bytes();
         let now_sec = 1_750_000_000u64;
 
-        let mut client_grant = NodeGrant {
-            user_id: derive_user_id(&user_pk),
-            user_pubkey: user_pk.clone(),
-            node_id: "variants-browser".to_string(),
-            role: NodeRole::Client as i32,
-            node_pubkey: client_sk.public_key_bytes(),
-            issued_at_unix_sec: now_sec - 60,
-            expires_at_unix_sec: 0,
-            user_signature: Vec::new(),
-            user_cert: None,
-        };
-        sign_node_grant(&mut client_grant, &user_sk);
-        let bundle_str = EnrollmentBundle::new(
+        let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
+        let client_grant = make_v3_node_grant(
+            &user_sk,
+            &client_sk,
+            "variants-browser",
+            NodeRole::Client,
+            now_sec - 60,
+            None,
+        );
+        let bundle_str = EnrollmentBundle::new_with_e2ee(
             vec!["https://c1.sshcast.net".to_string()],
             client_sk,
             client_grant,
+            Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key)),
+            Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed)),
         )
         .encode()
         .unwrap();
@@ -3198,28 +3652,25 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
         assert_eq!(ed_res["ok"], Value::Bool(true));
         assert_eq!(ed_res["added_key"]["key_type"], "ssh-ed25519");
 
-        // Sign challenge with P-521 key
+        // Sign challenge with P-521 key (v3 E2EE)
         let p521_expected = LoadedSshKey::from_ecdsa_p521_seed(&[0x66u8; 80], "p521@wasm").unwrap();
-        let mut relay_grant = NodeGrant {
-            user_id: derive_user_id(&user_pk),
-            user_pubkey: user_pk,
-            node_id: "bastion.variants".to_string(),
-            role: NodeRole::Relay as i32,
-            node_pubkey: relay_sk.public_key_bytes(),
-            issued_at_unix_sec: now_sec - 60,
-            expires_at_unix_sec: 0,
-            user_signature: Vec::new(),
-            user_cert: None,
-        };
-        sign_node_grant(&mut relay_grant, &user_sk);
+        let relay_grant = make_v3_node_grant(
+            &user_sk,
+            &relay_sk,
+            "bastion.variants",
+            NodeRole::Relay,
+            now_sec - 60,
+            None,
+        );
         let challenge = b"p521-challenge-payload";
-        let mut sign_req = SignRequest {
-            request_id: "req-p521-1".to_string(),
-            timestamp_unix_ms: now_sec * 1000,
-            key_blob: p521_expected.key_blob().to_vec(),
-            data: challenge.to_vec(),
-            flags: 0,
-            process_context: Some(ProcessContext {
+        let reply_kp = HybridKemKeypair::from_seed_32(&[0xa4; 32]);
+        let sign_req = build_sealed_sign_request(
+            "req-p521-1",
+            now_sec * 1000,
+            p521_expected.key_blob().to_vec(),
+            challenge.to_vec(),
+            0,
+            Some(ProcessContext {
                 hostname: "bastion.variants".to_string(),
                 uid: 1000,
                 pid: 99,
@@ -3228,12 +3679,13 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
                 cwd: "/home/user".to_string(),
                 ancestors: Vec::new(),
             }),
-            ssh_auth_context: None,
-            relay_grant: Some(relay_grant),
-            relay_signature: Vec::new(),
-            auth: None,
-        };
-        sign_sign_request(&mut sign_req, &relay_sk).unwrap();
+            None,
+            relay_grant,
+            &relay_sk,
+            &user_sk,
+            &reply_kp,
+            0x41,
+        );
         let frame = ServerStreamMessage {
             payload: Some(server_stream_message::Payload::SignRequest(sign_req)),
         };
@@ -3256,9 +3708,18 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
         let Some(client_stream_message::Payload::SignResponse(sr)) = resp_msg.payload else {
             panic!("expected SignResponse");
         };
-        assert!(sr.approved);
+        let sr_payload = open_verified_sign_response(
+            &sr,
+            "req-p521-1",
+            "bastion.variants",
+            "variants-browser",
+            &user_pk,
+            &reply_kp,
+            now_sec,
+        );
+        assert!(sr_payload.approved);
         p521_expected
-            .verify_ssh_signature_blob(challenge, &sr.signature_blob)
+            .verify_ssh_signature_blob(challenge, &sr_payload.signature_blob)
             .unwrap();
     }
 
@@ -3276,6 +3737,7 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
             expires_at_unix_sec: 0,
             user_signature: Vec::new(),
             user_cert: None,
+            user_enc_pubkey: Vec::new(),
         };
         sign_node_grant(&mut client_grant, &user_sk);
         let bundle = EnrollmentBundle::new(
@@ -3299,5 +3761,176 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
         let exp = engine.call_value(json!({ "op": "export_user_root_key" }));
         assert_eq!(exp["ok"], Value::Bool(true));
         assert!(exp["root_key_token"].as_str().unwrap().starts_with("scu1_"));
+    }
+
+    #[test]
+    fn test_wasm_build_delete_account_request() {
+        let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x61; 48]);
+        let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x62; 48]);
+        let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
+        let user_pk = user_sk.public_key_bytes();
+        let now_sec = 1_750_000_000u64;
+        let now_ms = now_sec * 1000;
+
+        let client_grant = make_v3_node_grant(
+            &user_sk,
+            &client_sk,
+            "del-browser",
+            NodeRole::Client,
+            now_sec - 60,
+            None,
+        );
+        let bundle = EnrollmentBundle::new_with_e2ee(
+            vec!["https://coord.example.com".to_string()],
+            client_sk,
+            client_grant,
+            Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key)),
+            Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed)),
+        );
+
+        let mut engine_no_rk = WasmWorkstationEngine::new();
+        assert_eq!(
+            engine_no_rk.call_value(json!({
+                "op": "set_bundle",
+                "bundle_str": bundle.encode().unwrap(),
+                "now_unix_sec": now_sec,
+            }))["ok"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            engine_no_rk.call_value(json!({
+                "op": "build_delete_account_request",
+                "timestamp_unix_ms": now_ms,
+            }))["ok"],
+            Value::Bool(false)
+        );
+
+        let mut engine = WasmWorkstationEngine::new();
+        let bundle_with_rk = format!(
+            "{}.rk_{}",
+            bundle.encode().unwrap(),
+            URL_SAFE_NO_PAD.encode(&*user_sk.seed_bytes())
+        );
+        assert_eq!(
+            engine.call_value(json!({
+                "op": "set_bundle",
+                "bundle_str": bundle_with_rk,
+                "now_unix_sec": now_sec,
+            }))["ok"],
+            Value::Bool(true)
+        );
+
+        let delete_nonce = [0x42u8; 16];
+        let node_nonce = [0x77u8; 16];
+        let resp = engine.call_value(json!({
+            "op": "build_delete_account_request",
+            "timestamp_unix_ms": now_ms,
+            "delete_nonce_b64": STANDARD.encode(delete_nonce),
+            "node_nonce_b64": STANDARD.encode(node_nonce),
+        }));
+        assert_eq!(resp["ok"], Value::Bool(true));
+        assert_eq!(resp["timestamp_unix_ms"], Value::from(now_ms));
+
+        let auth_bytes = STANDARD
+            .decode(resp["node_auth_proto_b64"].as_str().unwrap())
+            .unwrap();
+        let node_auth = sshcast_proto::v1::NodeAuth::decode(auth_bytes.as_slice()).unwrap();
+        assert!(node_auth.grant.as_ref().unwrap().user_cert.is_none());
+        assert_eq!(node_auth.nonce, node_nonce);
+        verify_node_auth(
+            &node_auth,
+            Some(NodeRole::Client),
+            now_ms,
+            DEFAULT_MAX_CLOCK_SKEW_MS,
+        )
+        .unwrap();
+
+        let got_nonce = STANDARD.decode(resp["nonce_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(got_nonce, delete_nonce);
+        let got_sig = STANDARD
+            .decode(resp["user_signature_b64"].as_str().unwrap())
+            .unwrap();
+        let expected_transcript =
+            canonical_delete_account_bytes(&user_pk, now_ms, &got_nonce);
+        verify_signature_bytes(&user_pk, &expected_transcript, &got_sig).unwrap();
+    }
+
+    #[test]
+    fn test_wasm_build_status_frame_report_presence_false() {
+        let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x71; 48]);
+        let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x72; 48]);
+        let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
+        let user_pk = user_sk.public_key_bytes();
+        let now_sec = 1_750_000_000u64;
+        let now_ms = now_sec * 1000 + 321;
+
+        let client_grant = make_v3_node_grant(
+            &user_sk,
+            &client_sk,
+            "private-browser",
+            NodeRole::Client,
+            now_sec - 60,
+            None,
+        );
+        let bundle = EnrollmentBundle::new_with_e2ee(
+            vec!["https://coord.example.com".to_string()],
+            client_sk,
+            client_grant,
+            Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key)),
+            Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed)),
+        );
+        let ssh_key = LoadedSshKey::from_ed25519_signing_key(
+            ed25519_dalek::SigningKey::from_bytes(&[0x88; 32]),
+            "stealth@browser",
+        );
+
+        let mut engine = WasmWorkstationEngine::new();
+        assert_eq!(
+            engine.call_value(json!({
+                "op": "set_bundle",
+                "bundle_str": bundle.encode().unwrap(),
+                "now_unix_sec": now_sec,
+            }))["ok"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            engine.call_value(json!({
+                "op": "add_ssh_key",
+                "pem": ssh_key.to_openssh_pem(),
+            }))["ok"],
+            Value::Bool(true)
+        );
+
+        let res = engine.call_value(json!({
+            "op": "build_status_frame",
+            "last_input_epoch_ms": now_ms,
+            "force_active": true,
+            "os": "Linux",
+            "report_presence": false,
+        }));
+        assert_eq!(res["ok"], Value::Bool(true));
+
+        let raw = STANDARD.decode(res["frame_b64"].as_str().unwrap()).unwrap();
+        let msg = ClientStreamMessage::decode(raw.as_slice()).unwrap();
+        let Some(client_stream_message::Payload::Status(st)) = msg.payload else {
+            panic!("expected Status payload");
+        };
+        assert!(st.os.is_empty());
+        assert_eq!(st.last_input_epoch_ms, 0);
+        assert!(st.force_active);
+        assert!(st.keys.is_empty());
+        assert_eq!(st.key_tags.len(), 1);
+        assert_eq!(
+            st.key_tags[0],
+            derive_key_routing_tag(&e2ee.identities_key, ssh_key.key_blob()).to_vec()
+        );
+
+        let enc_keys = st.encrypted_keys.as_ref().expect("encrypted_keys must be set");
+        let aad = identities_aad(&user_pk, "private-browser");
+        let pt = open_symmetric_envelope(&e2ee.identities_key, enc_keys, &aad).unwrap();
+        let decoded = PublicKeyListPayload::decode(pt.as_slice()).unwrap();
+        assert_eq!(decoded.keys.len(), 1);
+        assert_eq!(decoded.keys[0].key_blob, ssh_key.key_blob());
+        assert_eq!(decoded.keys[0].comment, "stealth@browser");
     }
 }

@@ -1,14 +1,22 @@
 use anyhow::{Context, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use rand::RngCore;
 use sshcast_proto::crypto::{sign_zellij_tunnel_frame, verify_zellij_tunnel_frame};
+use sshcast_proto::e2ee::HybridKemKeypair;
 use sshcast_proto::p2p::{
-    build_stun_binding_request, derive_p2p_session_keys, parse_stun_binding_response,
-    P2pEndpointHandshake, P2pStreamCipher,
+    build_stun_binding_request, derive_p2p_connection_keys, derive_zellij_tunnel_keys,
+    open_zellij_tunnel_frame, parse_stun_binding_response, seal_zellij_tunnel_frame,
+    P2pAeadStreamState, P2pAnswerHandshake, P2pEndpointHandshake, ZellijOpenAck, ZellijOpenInit,
+    MAX_P2P_AEAD_FRAME_LEN, ZELLIJ_DIR_C2R, ZELLIJ_DIR_R2C,
 };
 use sshcast_proto::v1::client_stream_message::Payload as ClientPayload;
 use sshcast_proto::v1::{
     ClientStreamMessage, NodeRole, RelayZellijStatus, ZellijFrameType, ZellijHostList,
     ZellijTunnelFrame,
 };
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::net::SocketAddr;
@@ -24,9 +32,136 @@ use crate::config::ClientConfig;
 #[derive(Debug, Clone)]
 pub struct DirectP2pPeer {
     pub addr: SocketAddr,
-    pub client_auth_token: [u8; 32],
-    pub relay_auth_token: [u8; 32],
-    pub cipher_key: [u8; 32],
+    pub master_key: Zeroizing<[u8; 32]>,
+}
+
+const LOOPBACK_AUTH_COOKIE_NAME: &str = "sshcast_zellij_auth";
+
+fn generate_hex_token_32() -> String {
+    let mut raw = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    hex::encode(raw)
+}
+
+fn is_valid_host_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 253
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        && !label.starts_with('.')
+        && !label.ends_with('.')
+        && !label.contains("..")
+}
+
+pub fn is_allowed_loopback_host(host_header: &str, expected_port: u16) -> bool {
+    let trimmed = host_header.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let (host, port_opt) = match trimmed.rsplit_once(':') {
+        Some((h, p)) if !h.contains(']') => match p.parse::<u16>() {
+            Ok(port) => (h, Some(port)),
+            Err(_) => return false,
+        },
+        _ => (trimmed.as_str(), None),
+    };
+    if let Some(port) = port_opt {
+        if port != expected_port {
+            return false;
+        }
+    }
+    if host == "localhost" || host == "127.0.0.1" {
+        return true;
+    }
+    if let Some(sub) = host.strip_suffix(".localhost") {
+        return is_valid_host_label(sub);
+    }
+    false
+}
+
+pub fn is_allowed_loopback_origin(origin_header: &str, expected_port: u16) -> bool {
+    let trimmed = origin_header.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Ok(url) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Some(port) = url.port() {
+        if port != expected_port {
+            return false;
+        }
+    }
+    let host_lc = host.to_ascii_lowercase();
+    if host_lc == "localhost" || host_lc == "127.0.0.1" {
+        return true;
+    }
+    if let Some(sub) = host_lc.strip_suffix(".localhost") {
+        return is_valid_host_label(sub);
+    }
+    false
+}
+
+fn parse_header_value(buf: &[u8], name: &str) -> Option<String> {
+    let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+    for line in header_str.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_query_param(path: &str, key: &str) -> Option<String> {
+    let (_, query) = path.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn strip_query_param(path: &str, key: &str) -> String {
+    let Some((base, query)) = path.split_once('?') else {
+        return path.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split_once('=').map(|(k, _)| k) != Some(key))
+        .collect();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
+fn extract_auth_cookie(cookie_header: &str) -> Option<String> {
+    for part in cookie_header.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == LOOPBACK_AUTH_COOKIE_NAME {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn constant_time_token_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
 fn now_unix_sec() -> u64 {
@@ -399,6 +534,7 @@ pub fn try_build_sshcast_asset_http_response(req_buf: &[u8]) -> Option<Vec<u8>> 
 
 pub struct ZellijProxyHub {
     cfg: ClientConfig,
+    proxy_auth_token: String,
     hosts: RwLock<Vec<RelayZellijStatus>>,
     senders: Mutex<Vec<(u64, mpsc::Sender<ClientStreamMessage>)>>,
     active_tunnels: Mutex<HashMap<String, mpsc::Sender<ZellijTunnelFrame>>>,
@@ -412,6 +548,7 @@ impl ZellijProxyHub {
     pub fn new(cfg: ClientConfig) -> Self {
         Self {
             cfg,
+            proxy_auth_token: generate_hex_token_32(),
             hosts: RwLock::new(Vec::new()),
             senders: Mutex::new(Vec::new()),
             active_tunnels: Mutex::new(HashMap::new()),
@@ -420,6 +557,23 @@ impl ZellijProxyHub {
             p2p_in_flight: Mutex::new(HashSet::new()),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    pub fn proxy_auth_token(&self) -> &str {
+        &self.proxy_auth_token
+    }
+
+    pub fn dashboard_url(&self, port: u16) -> String {
+        let p = if port == 0 {
+            if self.cfg.zellij_listen_port == 0 {
+                18080
+            } else {
+                self.cfg.zellij_listen_port
+            }
+        } else {
+            port
+        };
+        format!("http://localhost:{p}/?token={}", self.proxy_auth_token)
     }
 
     fn next_tunnel_id(&self, prefix: &str) -> String {
@@ -491,7 +645,7 @@ impl ZellijProxyHub {
                     let _ = tx.send(frame);
                 }
             }
-            ZellijFrameType::Data | ZellijFrameType::Close => {
+            ZellijFrameType::OpenAck | ZellijFrameType::Data | ZellijFrameType::Close => {
                 let is_close = frame.frame_type == ZellijFrameType::Close as i32;
                 let tx_opt = if is_close {
                     self.active_tunnels.lock().await.remove(&frame.tunnel_id)
@@ -534,29 +688,36 @@ impl ZellijProxyHub {
         let mut udp_candidates = Vec::new();
         let udp_sock = UdpSocket::bind("0.0.0.0:0").await?;
 
-        let (stun_req, tx_id) = build_stun_binding_request();
-        for srv in &self.cfg.stun_servers {
-            if tokio::time::timeout(
-                Duration::from_millis(250),
-                udp_sock.send_to(&stun_req, srv.as_str()),
-            )
-            .await
-            .is_ok()
-            {
-                let mut buf = [0u8; 512];
-                if let Ok(Ok((n, _))) =
-                    tokio::time::timeout(Duration::from_millis(350), udp_sock.recv_from(&mut buf))
-                        .await
+        if !self.cfg.stun_servers.is_empty() {
+            let (stun_req, tx_id) = build_stun_binding_request();
+            for srv in &self.cfg.stun_servers {
+                if tokio::time::timeout(
+                    Duration::from_millis(250),
+                    udp_sock.send_to(&stun_req, srv.as_str()),
+                )
+                .await
+                .is_ok()
                 {
-                    if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
-                        udp_candidates.push(mapped.to_string());
-                        break;
+                    let mut buf = [0u8; 512];
+                    if let Ok(Ok((n, _))) =
+                        tokio::time::timeout(Duration::from_millis(350), udp_sock.recv_from(&mut buf))
+                            .await
+                    {
+                        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
+                            udp_candidates.push(mapped.to_string());
+                            break;
+                        }
                     }
                 }
             }
         }
 
-        let offer = P2pEndpointHandshake::new(Vec::new(), udp_candidates);
+        let offer_kp = HybridKemKeypair::generate();
+        let offer = P2pEndpointHandshake::new(
+            Vec::new(),
+            udp_candidates,
+            offer_kp.public_key_slice(),
+        );
         let tunnel_id = self.next_tunnel_id("p2p");
         let mut offer_frame = ZellijTunnelFrame {
             tunnel_id: tunnel_id.clone(),
@@ -567,6 +728,7 @@ impl ZellijProxyHub {
             error_message: String::new(),
             sender_grant: Some(self.cfg.grant.clone()),
             sender_signature: Vec::new(),
+            seq: 0,
         };
         sign_zellij_tunnel_frame(&mut offer_frame, &self.cfg.node_signing_key)?;
         let offer_sig = offer_frame.sender_signature.clone();
@@ -600,24 +762,19 @@ impl ZellijProxyHub {
         )
         .context("P2P_ANSWER signature verification failed")?;
 
-        let answer = P2pEndpointHandshake::from_bytes(&answer_frame.payload)
+        let answer = P2pAnswerHandshake::from_bytes(&answer_frame.payload)
             .context("invalid P2P_ANSWER payload")?;
+        let (relay_cands, master_key) = answer
+            .open_with_offer_key(&tunnel_id, &offer_kp, &offer_sig)
+            .context("failed to decrypt P2P_ANSWER candidates")?;
 
-        for remote_udp in &answer.udp_candidates {
+        for remote_udp in &relay_cands.udp_candidates {
             if let Ok(addr) = remote_udp.parse::<SocketAddr>() {
                 let _ = udp_sock.send_to(b"SC_P2P_PUNCH", addr).await;
             }
         }
 
-        let (client_auth_token, relay_auth_token, cipher_key) = derive_p2p_session_keys(
-            &tunnel_id,
-            &offer,
-            &offer_sig,
-            &answer,
-            &answer_frame.sender_signature,
-        );
-
-        for cand in &answer.tcp_candidates {
+        for cand in &relay_cands.tcp_candidates {
             let Ok(addr) = cand.parse::<SocketAddr>() else {
                 continue;
             };
@@ -627,22 +784,36 @@ impl ZellijProxyHub {
                 continue;
             };
 
-            let mut c2r_cipher = P2pStreamCipher::new(cipher_key, b"c2r");
-            let mut r2c_cipher = P2pStreamCipher::new(cipher_key, b"r2c");
-            let mut auth_out = client_auth_token;
-            c2r_cipher.apply_keystream(&mut auth_out);
-            if probe_stream.write_all(&auth_out).await.is_err() {
+            let mut client_salt = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut client_salt);
+            if probe_stream.write_all(&client_salt).await.is_err() {
                 continue;
             }
-            let mut auth_in = [0u8; 32];
-            let Ok(Ok(_)) =
-                tokio::time::timeout(Duration::from_millis(600), probe_stream.read_exact(&mut auth_in))
-                    .await
+            let mut relay_salt = [0u8; 32];
+            let Ok(Ok(_)) = tokio::time::timeout(
+                Duration::from_millis(600),
+                probe_stream.read_exact(&mut relay_salt),
+            )
+            .await
             else {
                 continue;
             };
-            r2c_cipher.apply_keystream(&mut auth_in);
-            if auth_in != relay_auth_token {
+
+            let (c2r_auth, r2c_auth, _c2r_key, _r2c_key) =
+                derive_p2p_connection_keys(&master_key, &client_salt, &relay_salt);
+            if probe_stream.write_all(&*c2r_auth).await.is_err() {
+                continue;
+            }
+            let mut auth_in = [0u8; 32];
+            let Ok(Ok(_)) = tokio::time::timeout(
+                Duration::from_millis(600),
+                probe_stream.read_exact(&mut auth_in),
+            )
+            .await
+            else {
+                continue;
+            };
+            if !bool::from(auth_in.ct_eq(&*r2c_auth)) {
                 continue;
             }
             let _ = probe_stream.shutdown().await;
@@ -650,12 +821,10 @@ impl ZellijProxyHub {
             let canonical_id = answer_frame.relay_node_id.clone();
             let peer = DirectP2pPeer {
                 addr,
-                client_auth_token,
-                relay_auth_token,
-                cipher_key,
+                master_key: master_key.clone(),
             };
             tracing::info!(
-                "Established direct STUN/P2P channel to relay '{}' at {}",
+                "Established E2EE direct P2P channel to relay '{}' at {}",
                 canonical_id,
                 addr
             );
@@ -679,26 +848,33 @@ impl ZellijProxyHub {
                 .await
                 .context("direct P2P connect timeout")??;
 
-        let mut c2r_cipher = P2pStreamCipher::new(peer.cipher_key, b"c2r");
-        let mut r2c_cipher = P2pStreamCipher::new(peer.cipher_key, b"r2c");
+        let mut client_salt = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut client_salt);
+        p2p_stream.write_all(&client_salt).await?;
 
-        let mut auth_out = peer.client_auth_token;
-        c2r_cipher.apply_keystream(&mut auth_out);
-        p2p_stream.write_all(&auth_out).await?;
+        let mut relay_salt = [0u8; 32];
+        tokio::time::timeout(Duration::from_secs(2), p2p_stream.read_exact(&mut relay_salt))
+            .await
+            .context("direct P2P salt reply timeout")??;
 
+        let (c2r_auth, r2c_auth, c2r_key, r2c_key) =
+            derive_p2p_connection_keys(&peer.master_key, &client_salt, &relay_salt);
+
+        p2p_stream.write_all(&*c2r_auth).await?;
         let mut auth_in = [0u8; 32];
         tokio::time::timeout(Duration::from_secs(2), p2p_stream.read_exact(&mut auth_in))
             .await
             .context("direct P2P auth reply timeout")??;
-        r2c_cipher.apply_keystream(&mut auth_in);
-        if auth_in != peer.relay_auth_token {
+        if !bool::from(auth_in.ct_eq(&*r2c_auth)) {
             anyhow::bail!("direct P2P relay auth token mismatch");
         }
 
-        if !initial_req_bytes.is_empty() {
-            let mut enc = initial_req_bytes.to_vec();
-            c2r_cipher.apply_keystream(&mut enc);
-            p2p_stream.write_all(&enc).await?;
+        let mut tx_aead = P2pAeadStreamState::new(*c2r_key, ZELLIJ_DIR_C2R);
+        let mut rx_aead = P2pAeadStreamState::new(*r2c_key, ZELLIJ_DIR_R2C);
+
+        for chunk in initial_req_bytes.chunks(MAX_P2P_AEAD_FRAME_LEN) {
+            let framed = tx_aead.seal_frame(chunk).map_err(|e| anyhow::anyhow!("{e}"))?;
+            p2p_stream.write_all(&framed).await?;
         }
 
         let (mut b_rd, mut b_wr) = browser_stream.split();
@@ -711,9 +887,10 @@ impl ZellijProxyHub {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
-                let chunk = &mut buf[..n];
-                c2r_cipher.apply_keystream(chunk);
-                if p_wr.write_all(chunk).await.is_err() {
+                let Ok(framed) = tx_aead.seal_frame(&buf[..n]) else {
+                    break;
+                };
+                if p_wr.write_all(&framed).await.is_err() {
                     break;
                 }
             }
@@ -721,15 +898,23 @@ impl ZellijProxyHub {
         };
 
         let r2c = async {
-            let mut buf = vec![0u8; 16384];
+            let mut len_buf = [0u8; 4];
             loop {
-                let n = match p_rd.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
+                if p_rd.read_exact(&mut len_buf).await.is_err() {
+                    break;
+                }
+                let frame_len = u32::from_be_bytes(len_buf) as usize;
+                if frame_len < 16 || frame_len > MAX_P2P_AEAD_FRAME_LEN + 16 {
+                    break;
+                }
+                let mut ct = vec![0u8; frame_len];
+                if p_rd.read_exact(&mut ct).await.is_err() {
+                    break;
+                }
+                let Ok(pt) = rx_aead.open_frame(&ct) else {
+                    break;
                 };
-                let chunk = &mut buf[..n];
-                r2c_cipher.apply_keystream(chunk);
-                if b_wr.write_all(chunk).await.is_err() {
+                if b_wr.write_all(&pt).await.is_err() {
                     break;
                 }
             }
@@ -762,17 +947,26 @@ impl ZellijProxyHub {
             .await
             .insert(tunnel_id.clone(), in_tx);
 
+        let open_kp = HybridKemKeypair::generate();
+        let mut client_salt = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut client_salt);
+        let open_init = ZellijOpenInit {
+            client_eph_kem_pubkey_b64: URL_SAFE_NO_PAD.encode(open_kp.public_key_slice()),
+            client_salt_b64: URL_SAFE_NO_PAD.encode(client_salt),
+        };
         let mut open_frame = ZellijTunnelFrame {
             tunnel_id: tunnel_id.clone(),
             relay_node_id: relay_node_id.to_string(),
             client_node_id: self.cfg.grant.node_id.clone(),
             frame_type: ZellijFrameType::Open as i32,
-            payload: initial_req_bytes,
+            payload: open_init.to_bytes(),
             error_message: String::new(),
             sender_grant: Some(self.cfg.grant.clone()),
             sender_signature: Vec::new(),
+            seq: 0,
         };
         sign_zellij_tunnel_frame(&mut open_frame, &self.cfg.node_signing_key)?;
+        let open_sig = open_frame.sender_signature.clone();
 
         if let Err(e) = self
             .send_to_coordinator(ClientStreamMessage {
@@ -791,11 +985,101 @@ impl ZellijProxyHub {
             return Err(e);
         }
 
+        // Wait for signed OPEN_ACK to establish per-tunnel AEAD keys before sending any HTTP data.
+        let ack_frame = match tokio::time::timeout(Duration::from_secs(10), in_rx.recv()).await {
+            Ok(Some(f)) if f.frame_type == ZellijFrameType::OpenAck as i32 => f,
+            Ok(Some(f)) if f.frame_type == ZellijFrameType::Close as i32 => {
+                self.active_tunnels.lock().await.remove(&tunnel_id);
+                let msg = if f.error_message.is_empty() {
+                    "relay closed tunnel".to_string()
+                } else {
+                    f.error_message
+                };
+                let body = format!(
+                    "<!doctype html><html><body style=\"font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:2rem;\"><h2>Zellij Web Tunnel Error</h2><p>{}</p><p><a href=\"{}\" style=\"color:#38bdf8;\">&larr; Back to Sshcast Zellij Dashboard</a></p></body></html>",
+                    html_escape(&msg),
+                    html_escape(&self.dashboard_url(self.cfg.zellij_listen_port))
+                );
+                let resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = browser_stream.write_all(resp.as_bytes()).await;
+                return Ok(());
+            }
+            _ => {
+                self.active_tunnels.lock().await.remove(&tunnel_id);
+                anyhow::bail!("timed out waiting for signed OPEN_ACK from relay");
+            }
+        };
+
+        verify_zellij_tunnel_frame(
+            &ack_frame,
+            NodeRole::Relay,
+            &self.cfg.grant.user_pubkey,
+            now_unix_sec(),
+        )
+        .context("OPEN_ACK signature verification failed")?;
+
+        let ack_body = ZellijOpenAck::from_bytes(&ack_frame.payload)
+            .context("invalid OPEN_ACK payload")?;
+        let ack_encap = URL_SAFE_NO_PAD
+            .decode(ack_body.relay_kem_encapsulation_b64.trim_end_matches('='))
+            .context("invalid OPEN_ACK encapsulation base64")?;
+        let relay_salt = URL_SAFE_NO_PAD
+            .decode(ack_body.relay_salt_b64.trim_end_matches('='))
+            .context("invalid OPEN_ACK salt base64")?;
+        let shared_secret = open_kp
+            .decapsulate(&ack_encap)
+            .context("OPEN_ACK KEM decapsulation failed")?;
+        let (c2r_key, r2c_key) = derive_zellij_tunnel_keys(
+            &tunnel_id,
+            &self.cfg.grant.node_id,
+            relay_node_id,
+            &shared_secret,
+            &open_sig,
+            &ack_frame.sender_signature,
+            &client_salt,
+            &relay_salt,
+        );
+
+        let mut c2r_seq = 0u64;
+        for chunk in initial_req_bytes.chunks(MAX_P2P_AEAD_FRAME_LEN) {
+            let ct = seal_zellij_tunnel_frame(
+                &c2r_key,
+                &tunnel_id,
+                ZellijFrameType::Data as i32,
+                ZELLIJ_DIR_C2R,
+                c2r_seq,
+                chunk,
+            );
+            let data_frame = ZellijTunnelFrame {
+                tunnel_id: tunnel_id.clone(),
+                relay_node_id: relay_node_id.to_string(),
+                client_node_id: self.cfg.grant.node_id.clone(),
+                frame_type: ZellijFrameType::Data as i32,
+                payload: ct,
+                error_message: String::new(),
+                sender_grant: None,
+                sender_signature: Vec::new(),
+                seq: c2r_seq,
+            };
+            c2r_seq += 1;
+            self.send_to_coordinator(ClientStreamMessage {
+                payload: Some(ClientPayload::ZellijFrame(data_frame)),
+            })
+            .await?;
+        }
+
         let (mut b_rd, mut b_wr) = browser_stream.into_split();
         let hub_for_write = Arc::clone(self);
         let tunnel_id_wr = tunnel_id.clone();
         let relay_id_wr = relay_node_id.to_string();
         let client_id_wr = self.cfg.grant.node_id.clone();
+        let c2r_key_wr = c2r_key.clone();
+        let next_c2r_seq = Arc::new(AtomicU64::new(c2r_seq));
+        let next_c2r_seq_wr = Arc::clone(&next_c2r_seq);
 
         let mut b2r_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 16384];
@@ -803,15 +1087,25 @@ impl ZellijProxyHub {
                 match b_rd.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let seq = next_c2r_seq_wr.fetch_add(1, Ordering::Relaxed);
+                        let ct = seal_zellij_tunnel_frame(
+                            &c2r_key_wr,
+                            &tunnel_id_wr,
+                            ZellijFrameType::Data as i32,
+                            ZELLIJ_DIR_C2R,
+                            seq,
+                            &buf[..n],
+                        );
                         let data_frame = ZellijTunnelFrame {
                             tunnel_id: tunnel_id_wr.clone(),
                             relay_node_id: relay_id_wr.clone(),
                             client_node_id: client_id_wr.clone(),
                             frame_type: ZellijFrameType::Data as i32,
-                            payload: buf[..n].to_vec(),
+                            payload: ct,
                             error_message: String::new(),
                             sender_grant: None,
                             sender_signature: Vec::new(),
+                            seq,
                         };
                         if hub_for_write
                             .send_to_coordinator(ClientStreamMessage {
@@ -827,6 +1121,7 @@ impl ZellijProxyHub {
             }
         });
 
+        let mut expected_r2c_seq = 0u64;
         let mut received_any_data = false;
         let mut closed_by_relay = false;
         while let Some(frame) = in_rx.recv().await {
@@ -834,9 +1129,9 @@ impl ZellijProxyHub {
                 closed_by_relay = true;
                 if !received_any_data && !frame.error_message.is_empty() {
                     let body = format!(
-                        "<!doctype html><html><body style=\"font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:2rem;\"><h2>Zellij Web Tunnel Error</h2><p>{}</p><p><a href=\"http://localhost:{}/\" style=\"color:#38bdf8;\">&larr; Back to Sshcast Zellij Dashboard</a></p></body></html>",
+                        "<!doctype html><html><body style=\"font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:2rem;\"><h2>Zellij Web Tunnel Error</h2><p>{}</p><p><a href=\"{}\" style=\"color:#38bdf8;\">&larr; Back to Sshcast Zellij Dashboard</a></p></body></html>",
                         html_escape(&frame.error_message),
-                        self.cfg.zellij_listen_port
+                        html_escape(&self.dashboard_url(self.cfg.zellij_listen_port))
                     );
                     let resp = format!(
                         "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -847,9 +1142,30 @@ impl ZellijProxyHub {
                 }
                 break;
             }
-            if !frame.payload.is_empty() {
+            if frame.seq != expected_r2c_seq {
+                tracing::warn!(
+                    "Rejecting out-of-order Zellij frame on {} (got seq {}, expected {})",
+                    tunnel_id,
+                    frame.seq,
+                    expected_r2c_seq
+                );
+                break;
+            }
+            expected_r2c_seq += 1;
+            let Ok(pt) = open_zellij_tunnel_frame(
+                &r2c_key,
+                &tunnel_id,
+                frame.frame_type,
+                ZELLIJ_DIR_R2C,
+                frame.seq,
+                &frame.payload,
+            ) else {
+                tracing::warn!("Rejecting tampered Zellij frame on {}", tunnel_id);
+                break;
+            };
+            if !pt.is_empty() {
                 received_any_data = true;
-                if b_wr.write_all(&frame.payload).await.is_err() {
+                if b_wr.write_all(&pt).await.is_err() {
                     break;
                 }
             }
@@ -860,15 +1176,25 @@ impl ZellijProxyHub {
         b2r_task.abort();
         self.active_tunnels.lock().await.remove(&tunnel_id);
         if !closed_by_relay {
+            let seq = next_c2r_seq.fetch_add(1, Ordering::Relaxed);
+            let ct = seal_zellij_tunnel_frame(
+                &c2r_key,
+                &tunnel_id,
+                ZellijFrameType::Close as i32,
+                ZELLIJ_DIR_C2R,
+                seq,
+                b"",
+            );
             let close_frame = ZellijTunnelFrame {
                 tunnel_id,
                 relay_node_id: relay_node_id.to_string(),
                 client_node_id: self.cfg.grant.node_id.clone(),
                 frame_type: ZellijFrameType::Close as i32,
-                payload: Vec::new(),
+                payload: ct,
                 error_message: String::new(),
                 sender_grant: None,
                 sender_signature: Vec::new(),
+                seq,
             };
             let _ = self
                 .send_to_coordinator(ClientStreamMessage {
@@ -919,8 +1245,9 @@ impl ZellijProxyHub {
                         } else {
                             r#"<span class="tag active">ACTIVE</span>"#
                         };
+                        let tok = html_escape(&self.proxy_auth_token);
                         sessions_html.push_str(&format!(
-                            r#"<a class="session-row" href="http://{short_esc}.localhost:{bound_port}/{s_name_esc}">
+                            r#"<a class="session-row" href="http://{short_esc}.localhost:{bound_port}/{s_name_esc}?token={tok}">
                                 <div>
                                     <span class="session-name">{s_name_esc}</span>
                                     <span class="session-meta">{s_info_esc}</span>
@@ -934,6 +1261,7 @@ impl ZellijProxyHub {
 
                 let node_esc = html_escape(&h.node_id);
                 let short_esc = html_escape(short);
+                let tok = html_escape(&self.proxy_auth_token);
                 host_cards.push_str(&format!(
                     r#"<div class="card">
                         <div class="card-header">
@@ -943,11 +1271,11 @@ impl ZellijProxyHub {
                             </div>
                             <div class="header-actions">
                                 {transport_badge}
-                                <a class="btn-secondary" href="http://{short_esc}.localhost:{bound_port}/">Zellij Home</a>
+                                <a class="btn-secondary" href="http://{short_esc}.localhost:{bound_port}/?token={tok}">Zellij Home</a>
                             </div>
                         </div>
                         {sessions_html}
-                        <form class="new-session" onsubmit="event.preventDefault(); var s = this.elements.session.value.trim(); window.location.href = 'http://{short_esc}.localhost:{bound_port}/' + encodeURIComponent(s);">
+                        <form class="new-session" onsubmit="event.preventDefault(); var s = this.elements.session.value.trim(); window.location.href = 'http://{short_esc}.localhost:{bound_port}/' + encodeURIComponent(s) + '?token={tok}';">
                             <input type="text" name="session" placeholder="New or existing session name (e.g. main)..." required />
                             <button type="submit">Launch Session</button>
                         </form>
@@ -1196,6 +1524,68 @@ impl ZellijProxyHub {
             return Ok(());
         };
 
+        // Block DNS rebinding: only allow localhost, 127.0.0.1, or <valid-label>.localhost on bound_port.
+        if !is_allowed_loopback_host(&host_header, bound_port) {
+            let body = "Forbidden: invalid Host header";
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return Ok(());
+        }
+
+        // Block cross-origin WebSocket hijacking & CSRF when Origin is present.
+        if let Some(origin) = parse_header_value(&init_buf, "origin") {
+            if !is_allowed_loopback_origin(&origin, bound_port) {
+                let body = "Forbidden: invalid Origin header";
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                return Ok(());
+            }
+        }
+
+        // Require per-launch loopback token via ?token= (which sets HttpOnly; SameSite=Strict cookie & redirects)
+        // or matching Cookie header.
+        if let Some(q_tok) = extract_query_param(&path, "token") {
+            if !constant_time_token_eq(&q_tok, &self.proxy_auth_token) {
+                let body = "Forbidden: invalid loopback session token";
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                return Ok(());
+            }
+            let clean_path = strip_query_param(&path, "token");
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {clean_path}\r\nSet-Cookie: {LOOPBACK_AUTH_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                self.proxy_auth_token
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return Ok(());
+        }
+
+        let cookie_ok = parse_header_value(&init_buf, "cookie")
+            .and_then(|c| extract_auth_cookie(&c))
+            .is_some_and(|val| constant_time_token_eq(&val, &self.proxy_auth_token));
+        if !cookie_ok && path != "/favicon.ico" {
+            let body = "Forbidden: missing Sshcast Zellij proxy auth token. Open the dashboard via the tray menu or startup URL.";
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return Ok(());
+        }
+
         if let Some(static_resp) = try_build_sshcast_asset_http_response(&init_buf) {
             stream.write_all(&static_resp).await?;
             let _ = stream.shutdown().await;
@@ -1269,7 +1659,10 @@ impl ZellijProxyHub {
             None => (trimmed_path.trim(), ""),
         };
         if !host_seg.is_empty() {
-            let redirect_url = format!("http://{host_seg}.localhost:{bound_port}/{rest_seg}");
+            let redirect_url = format!(
+                "http://{host_seg}.localhost:{bound_port}/{rest_seg}?token={}",
+                self.proxy_auth_token
+            );
             let resp = format!(
                 "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 redirect_url
@@ -1288,9 +1681,8 @@ pub async fn serve_zellij_proxy_with_listener(
 ) -> Result<()> {
     let bound_port = listener.local_addr()?.port();
     tracing::info!(
-        "Zellij Web local proxy listening on http://localhost:{}/ (and http://<host>.localhost:{}/<session>)",
-        bound_port,
-        bound_port
+        "Zellij Web local proxy listening on {} (authenticated loopback)",
+        hub.dashboard_url(bound_port)
     );
 
     loop {
@@ -1317,21 +1709,26 @@ pub async fn serve_zellij_proxy_with_listener(
     }
 }
 
-/// Opens `http://localhost:<port>/` in the user's default system browser.
-pub fn open_zellij_dashboard_in_browser(port: u16) {
-    let url = format!("http://localhost:{}/", if port == 0 { 18080 } else { port });
+/// Opens the given dashboard URL (e.g. `hub.dashboard_url(port)`) in the user's default system browser.
+pub fn open_zellij_dashboard_url(url: &str) {
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
+            .args(["/C", "start", "", url])
             .spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(&url).spawn();
+        let _ = std::process::Command::new("open").arg(url).spawn();
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
+}
+
+/// Opens `http://localhost:<port>/` in the user's default system browser.
+pub fn open_zellij_dashboard_in_browser(port: u16) {
+    let url = format!("http://localhost:{}/", if port == 0 { 18080 } else { port });
+    open_zellij_dashboard_url(&url);
 }

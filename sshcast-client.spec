@@ -2,7 +2,7 @@
 %global rustflags_codegen_units 16
 
 Name:           sshcast-client
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Workstation GUI and Enrollment CLI for Sshcast Roaming SSH Agent
 License:        MIT OR Apache-2.0

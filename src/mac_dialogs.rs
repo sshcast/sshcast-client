@@ -14,7 +14,7 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+    NSData, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
 };
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -58,6 +58,25 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     pb.clearContents();
     let ns_str = NSString::from_str(text);
     unsafe { pb.setString_forType(&ns_str, NSPasteboardTypeString) }
+}
+
+/// Copies a sensitive secret (`scu2_`, `sc2_`, `.rk_`) to the macOS pasteboard marked concealed &
+/// transient so clipboard managers ignore it.
+pub fn copy_secret_to_clipboard(text: &str) -> bool {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let ns_str = NSString::from_str(text);
+    let ok = unsafe { pb.setString_forType(&ns_str, NSPasteboardTypeString) };
+    if ok {
+        let empty = NSData::new();
+        let concealed = NSString::from_str("org.nspasteboard.ConcealedType");
+        let transient = NSString::from_str("org.nspasteboard.TransientType");
+        unsafe {
+            let _ = pb.setData_forType(Some(&empty), &concealed);
+            let _ = pb.setData_forType(Some(&empty), &transient);
+        }
+    }
+    ok
 }
 
 pub fn paste_from_clipboard() -> Option<String> {
@@ -1490,7 +1509,7 @@ define_class!(
             if format_root_key_allowlist().is_some() {
                 match export_user_root_key(None) {
                     Ok(tok) => {
-                        let msg = if copy_to_clipboard(&tok) {
+                        let msg = if copy_secret_to_clipboard(&tok) {
                             "Copied user root key to clipboard (paste on secondary workstation)!"
                         } else {
                             "Failed to copy root key to clipboard."
@@ -1627,7 +1646,7 @@ define_class!(
                     } else {
                         format!("sshcast-client init --bundle {token}")
                     };
-                    let _ = copy_to_clipboard(&cli_cmd);
+                    let _ = copy_secret_to_clipboard(&cli_cmd);
                     let status = format!(
                         "Minted bundle for '{}' & copied CLI command to clipboard!",
                         node_name.trim()
@@ -1655,9 +1674,9 @@ define_class!(
             BUNDLE_WINDOW.with(|cell| {
                 if let Some(ref w) = *cell.borrow() {
                     let tok = w.token_out_edit.stringValue().to_string();
-                    if !tok.is_empty() && copy_to_clipboard(&tok) {
+                    if !tok.is_empty() && copy_secret_to_clipboard(&tok) {
                         w.footer_status.setStringValue(&NSString::from_str(
-                            "Copied sc1_ bundle token to clipboard!",
+                            "Copied sc2_ bundle token to clipboard!",
                         ));
                     }
                 }
@@ -1669,7 +1688,7 @@ define_class!(
             BUNDLE_WINDOW.with(|cell| {
                 if let Some(ref w) = *cell.borrow() {
                     let cmd = w.cmd_out_edit.stringValue().to_string();
-                    if !cmd.is_empty() && copy_to_clipboard(&cmd) {
+                    if !cmd.is_empty() && copy_secret_to_clipboard(&cmd) {
                         w.footer_status.setStringValue(&NSString::from_str(
                             "Copied CLI command to clipboard!",
                         ));

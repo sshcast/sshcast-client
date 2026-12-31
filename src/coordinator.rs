@@ -1,14 +1,22 @@
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
+use prost::Message;
 use sshcast_proto::crypto::{
-    create_node_auth, derive_user_id, validate_public_key_bytes, verify_sign_request,
+    create_node_auth, derive_user_id, sign_sign_response, validate_public_key_bytes,
+    verify_relay_zellij_status, verify_sign_request_e2ee,
+};
+use sshcast_proto::e2ee::{
+    derive_key_routing_tag, identities_aad, seal_hybrid_envelope, seal_symmetric_envelope,
+    sign_request_aad, sign_response_aad, zellij_status_aad,
 };
 use sshcast_proto::v1::client_stream_message::Payload as ClientPayload;
 use sshcast_proto::v1::server_stream_message::Payload as ServerPayload;
 use sshcast_proto::v1::sshcast_service_client::SshcastServiceClient;
 use sshcast_proto::v1::{
-    ClientStreamMessage, NodeGrant, SignAck, SignRequest, SignResponse, WorkstationStatus,
+    ClientStreamMessage, NodeGrant, PublicKeyListPayload, RelayZellijStatus,
+    RelayZellijStatusPayload, SignAck, SignRequest, SignRequestPayload, SignResponse,
+    SignResponsePayload, WorkstationStatus, ZellijHostList,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -283,9 +291,11 @@ impl WorkstationManager {
             .iter()
             .any(|s| sshcast_proto::dns::is_dns_discovery_entry(s).is_some());
 
+        let dns_servers = self.cfg.dns_servers.clone();
         let discovery = tokio::task::spawn_blocking({
             let entries = configured_entries.clone();
-            move || sshcast_proto::dns::resolve_swarm_discovery(&entries)
+            let dns_servers = dns_servers.clone();
+            move || sshcast_proto::dns::resolve_swarm_discovery_with_dns(&entries, &dns_servers)
         })
         .await
         .unwrap_or_default();
@@ -311,7 +321,12 @@ impl WorkstationManager {
         )
         .await;
 
-        let pairing_handle = self.spawn_pairing_listener(shutdown_rx.clone());
+        let pairing_handle = if self.cfg.enable_pairing_poll {
+            Some(self.spawn_pairing_listener(shutdown_rx.clone()))
+        } else {
+            tracing::info!("Background device pairing listener disabled by config (enable_pairing_poll = false)");
+            None
+        };
 
         let mut active_streams: HashMap<String, (watch::Sender<bool>, tokio::task::JoinHandle<()>)> =
             HashMap::new();
@@ -348,8 +363,9 @@ impl WorkstationManager {
                     }
                     _ = dns_ticker.tick() => {
                         let entries = configured_entries.clone();
+                        let dns_servers_tick = dns_servers.clone();
                         if let Ok(disc) = tokio::task::spawn_blocking(move || {
-                            sshcast_proto::dns::resolve_swarm_discovery(&entries)
+                            sshcast_proto::dns::resolve_swarm_discovery_with_dns(&entries, &dns_servers_tick)
                         }).await {
                             if self.cfg.operator_url.is_none() {
                                 if let Some(op_url) = disc.operator_url {
@@ -418,7 +434,9 @@ impl WorkstationManager {
             let _ = stop_tx.send(true);
             let _ = handle.await;
         }
-        let _ = pairing_handle.await;
+        if let Some(ph) = pairing_handle {
+            let _ = ph.await;
+        }
         if let Some(zh) = zellij_handle {
             let _ = zh.await;
         }
@@ -1103,9 +1121,9 @@ async fn run_single_coordinator_stream(
     })
     .await?;
 
-    // 2. Immediately push initial WorkstationStatus (including local filtered public keys)
+    // 2. Immediately push initial encrypted WorkstationStatus (blinded key_tags + encrypted public keys)
     let initial_status =
-        build_workstation_status(local_agent, force_active_flag.load(Ordering::Relaxed)).await;
+        build_workstation_status(cfg, &current_grant, local_agent, force_active_flag.load(Ordering::Relaxed)).await?;
     tx.send(ClientStreamMessage {
         payload: Some(ClientPayload::Status(initial_status)),
     })
@@ -1140,10 +1158,12 @@ async fn run_single_coordinator_stream(
             }
             _ = heartbeat_ticker.tick() => {
                 let status = build_workstation_status(
+                    cfg,
+                    &current_grant,
                     local_agent,
                     force_active_flag.load(Ordering::Relaxed),
                 )
-                .await;
+                .await?;
                 if tx.send(ClientStreamMessage {
                     payload: Some(ClientPayload::Status(status)),
                 }).await.is_err() {
@@ -1172,13 +1192,22 @@ async fn run_single_coordinator_stream(
                     Some(ServerPayload::SignRequest(sign_req)) => {
                         let req_id = sign_req.request_id.clone();
 
-                        if let Ok(local_keys) = local_agent.list_filtered_keys().await {
-                            if !local_keys.iter().any(|k| k.key_blob == sign_req.key_blob) {
-                                tracing::info!(
-                                    "Ignoring SignRequest {} because requested key is not loaded on this workstation",
-                                    req_id
-                                );
-                                continue;
+                        if let Some(identities_key) = cfg.identities_key.as_deref() {
+                            if !sign_req.key_tag.is_empty() {
+                                if let Ok(local_keys) = local_agent.list_filtered_keys().await {
+                                    let matches_tag = local_keys.iter().any(|k| {
+                                        derive_key_routing_tag(identities_key, &k.key_blob)
+                                            .as_slice()
+                                            == sign_req.key_tag.as_slice()
+                                    });
+                                    if !matches_tag {
+                                        tracing::info!(
+                                            "Ignoring SignRequest {} because blinded key_tag is not loaded on this workstation",
+                                            req_id
+                                        );
+                                        continue;
+                                    }
+                                }
                             }
                         }
 
@@ -1270,20 +1299,29 @@ async fn run_single_coordinator_stream(
                                 .complete_request(&req_id, generation);
 
                             if cancel_rx.borrow().is_none() {
-                                for resp_tx in responders {
-                                    let _ = resp_tx
-                                        .send(ClientStreamMessage {
-                                            payload: Some(ClientPayload::SignResponse(
-                                                sign_resp.clone(),
-                                            )),
-                                        })
-                                        .await;
+                                if sign_resp.encrypted_payload.is_some() {
+                                    for resp_tx in responders {
+                                        let _ = resp_tx
+                                            .send(ClientStreamMessage {
+                                                payload: Some(ClientPayload::SignResponse(
+                                                    sign_resp.clone(),
+                                                )),
+                                            })
+                                            .await;
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        "Dropping unencrypted SignResponse for {} ({})",
+                                        req_id,
+                                        sign_resp.error_message
+                                    );
                                 }
                             }
                         });
                     }
                     Some(ServerPayload::ZellijHostList(list)) => {
-                        zellij_hub.update_host_list(list).await;
+                        let decrypted_list = decrypt_zellij_host_list(list, cfg);
+                        zellij_hub.update_host_list(decrypted_list).await;
                     }
                     Some(ServerPayload::ZellijFrame(z_frame)) => {
                         zellij_hub.handle_incoming_frame(z_frame).await;
@@ -1296,29 +1334,153 @@ async fn run_single_coordinator_stream(
 }
 
 async fn build_workstation_status(
+    cfg: &ClientConfig,
+    current_grant: &NodeGrant,
     local_agent: &LocalAgentConnector,
     force_active: bool,
-) -> WorkstationStatus {
+) -> Result<WorkstationStatus> {
+    let (_enc_kp, identities_key) = cfg.require_e2ee_keys()?;
     let keys = local_agent.list_filtered_keys().await.unwrap_or_default();
-    let last_input_epoch_ms = match tokio::time::timeout(
-        Duration::from_millis(800),
-        tokio::task::spawn_blocking(query_last_input_epoch_ms),
-    )
-    .await
-    {
-        Ok(Ok(ts)) => ts,
-        _ => now_unix_ms(),
+    let key_tags: Vec<Vec<u8>> = keys
+        .iter()
+        .map(|k| derive_key_routing_tag(identities_key, &k.key_blob).to_vec())
+        .collect();
+    let payload = PublicKeyListPayload { keys };
+    let mut payload_bytes = Vec::new();
+    payload
+        .encode(&mut payload_bytes)
+        .expect("prost encode cannot fail on Vec");
+    let aad = identities_aad(&current_grant.user_pubkey, &current_grant.node_id);
+    let encrypted_keys = seal_symmetric_envelope(identities_key, &aad, &payload_bytes);
+
+    let (last_input_epoch_ms, os) = if cfg.report_presence {
+        let ts = match tokio::time::timeout(
+            Duration::from_millis(800),
+            tokio::task::spawn_blocking(query_last_input_epoch_ms),
+        )
+        .await
+        {
+            Ok(Ok(ts)) => ts,
+            _ => now_unix_ms(),
+        };
+        (ts, current_os_name().to_string())
+    } else {
+        (0, String::new())
     };
-    WorkstationStatus {
+
+    Ok(WorkstationStatus {
         last_input_epoch_ms,
         force_active,
-        os: current_os_name().to_string(),
-        keys,
+        os,
+        keys: Vec::new(),
+        key_tags,
+        encrypted_keys: Some(encrypted_keys),
+        keys_updated_at_unix_ms: now_unix_ms(),
+    })
+}
+
+fn decrypt_zellij_host_list(list: ZellijHostList, cfg: &ClientConfig) -> ZellijHostList {
+    let Some(enc_kp) = cfg.user_enc_keypair.as_ref() else {
+        return ZellijHostList { hosts: Vec::new() };
+    };
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut hosts = Vec::with_capacity(list.hosts.len());
+    for h in list.hosts {
+        if verify_relay_zellij_status(&h, now_sec).is_err() {
+            continue;
+        }
+        let Some(ref grant) = h.relay_grant else {
+            continue;
+        };
+        if grant.user_pubkey != cfg.grant.user_pubkey {
+            continue;
+        }
+        let Some(ref env) = h.encrypted_status else {
+            continue;
+        };
+        let aad = zellij_status_aad(&h.node_id, &grant.user_pubkey, h.updated_at_unix_ms);
+        let Ok(pt) = enc_kp.open_hybrid_envelope(env, &aad) else {
+            continue;
+        };
+        let Ok(payload) = RelayZellijStatusPayload::decode(pt.as_slice()) else {
+            continue;
+        };
+        hosts.push(RelayZellijStatus {
+            node_id: h.node_id,
+            zellij_enabled: payload.zellij_enabled,
+            sessions: payload.sessions,
+            updated_at_unix_ms: h.updated_at_unix_ms,
+            encrypted_status: None,
+            relay_grant: h.relay_grant,
+            relay_signature: Vec::new(),
+        });
+    }
+    ZellijHostList { hosts }
+}
+
+fn seal_signed_response(
+    request_id: String,
+    relay_node_id: &str,
+    relay_reply_kem_pubkey: &[u8],
+    cfg: &ClientConfig,
+    approved: bool,
+    signature_blob: Vec<u8>,
+    error_message: String,
+) -> SignResponse {
+    let handled_by_node_id = cfg.grant.node_id.clone();
+    let payload = SignResponsePayload {
+        approved,
+        signature_blob,
+        error_message,
+        handled_by_node_id: handled_by_node_id.clone(),
+    };
+    let mut payload_bytes = Vec::new();
+    payload
+        .encode(&mut payload_bytes)
+        .expect("prost encode cannot fail on Vec");
+    let aad = sign_response_aad(
+        &request_id,
+        relay_node_id,
+        &handled_by_node_id,
+        &cfg.grant.user_pubkey,
+    );
+    match seal_hybrid_envelope(relay_reply_kem_pubkey, &aad, &payload_bytes) {
+        Ok(env) => {
+            let mut resp = SignResponse {
+                request_id,
+                approved: false,
+                signature_blob: Vec::new(),
+                error_message: String::new(),
+                handled_by_node_id,
+                encrypted_payload: Some(env),
+                client_grant: Some(cfg.grant.clone()),
+                client_signature: Vec::new(),
+            };
+            let _ = sign_sign_response(&mut resp, &cfg.node_signing_key);
+            resp
+        }
+        Err(e) => {
+            tracing::error!("Failed to encrypt SignResponse for {}: {}", request_id, e);
+            SignResponse {
+                request_id,
+                approved: false,
+                signature_blob: Vec::new(),
+                error_message: String::new(),
+                handled_by_node_id,
+                encrypted_payload: None,
+                client_grant: None,
+                client_signature: Vec::new(),
+            }
+        }
     }
 }
 
-/// Verifies `SignRequest` end-to-end against the user's root public key, evaluates 15m session trust rules
-/// or invokes the user prompter, and bridges approved requests to the local OS SSH agent.
+/// Verifies a v3 E2EE `SignRequest` end-to-end against the user's root public key, decrypts its
+/// payload, verifies `process_context.hostname == relay_grant.node_id`, evaluates 15m session trust
+/// rules or prompts the user, and returns an encrypted & signed v3 `SignResponse`.
 pub async fn handle_incoming_sign_request(
     req: SignRequest,
     cfg: &ClientConfig,
@@ -1329,53 +1491,103 @@ pub async fn handle_incoming_sign_request(
 ) -> SignResponse {
     let request_id = req.request_id.clone();
     let handled_by_node_id = cfg.grant.node_id.clone();
+    let unencrypted_reject = |msg: String| SignResponse {
+        request_id: request_id.clone(),
+        approved: false,
+        signature_blob: Vec::new(),
+        error_message: msg,
+        handled_by_node_id: handled_by_node_id.clone(),
+        encrypted_payload: None,
+        client_grant: None,
+        client_signature: Vec::new(),
+    };
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
 
-    // 1. Cryptographic End-to-End Verification:
-    //    a) Verify relay_grant signature and expiration
-    //    b) Verify ProcessContext.hostname == relay_grant.node_id
-    //    c) Verify relay_signature over canonical request fields
-    if let Err(e) = verify_sign_request(&req, now_sec) {
+    // 1. Cryptographic End-to-End Verification (v3 E2EE mandatory)
+    if let Err(e) = verify_sign_request_e2ee(&req, now_sec) {
         tracing::error!(
-            "SECURITY ALERT: Rejecting SignRequest {} due to failed end-to-end verification: {}",
+            "SECURITY ALERT: Rejecting SignRequest {} due to failed v3 E2EE verification: {}",
             request_id,
             e
         );
-        return SignResponse {
-            request_id,
-            approved: false,
-            signature_blob: Vec::new(),
-            error_message: format!("end-to-end cryptographic verification failed: {e}"),
-            handled_by_node_id,
-        };
+        return unencrypted_reject(format!("end-to-end cryptographic verification failed: {e}"));
     }
 
-    //    d) Verify that relay_grant.user_pubkey matches THIS workstation's user_pubkey!
-    let relay_user_pk = req
-        .relay_grant
-        .as_ref()
-        .map(|g| g.user_pubkey.as_slice())
-        .unwrap_or(&[]);
-    if relay_user_pk != cfg.grant.user_pubkey.as_slice() {
+    let relay_grant = req.relay_grant.as_ref().expect("verified relay_grant");
+    if relay_grant.user_pubkey.as_slice() != cfg.grant.user_pubkey.as_slice() {
         tracing::error!(
             "SECURITY ALERT: SignRequest {} relay_grant.user_pubkey does not match workstation user_pubkey!",
             request_id
         );
-        return SignResponse {
-            request_id,
-            approved: false,
-            signature_blob: Vec::new(),
-            error_message: "relay_grant user_pubkey mismatch".to_string(),
-            handled_by_node_id,
-        };
+        return unencrypted_reject("relay_grant user_pubkey mismatch".to_string());
     }
 
+    let (enc_kp, identities_key) = match cfg.require_e2ee_keys() {
+        Ok(v) => v,
+        Err(e) => return unencrypted_reject(e.to_string()),
+    };
+    let enc_env = req.encrypted_payload.as_ref().expect("verified encrypted_payload");
+    let req_aad = sign_request_aad(
+        &req.request_id,
+        req.timestamp_unix_ms,
+        &relay_grant.node_id,
+        &relay_grant.user_pubkey,
+        &req.key_tag,
+    );
+    let pt_bytes = match enc_kp.open_hybrid_envelope(enc_env, &req_aad) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!("Failed to decrypt SignRequest {}: {}", request_id, e);
+            return unencrypted_reject("failed to decrypt E2EE sign request".to_string());
+        }
+    };
+    let payload = match SignRequestPayload::decode(pt_bytes.as_slice()) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!("Failed to decode SignRequestPayload {}: {}", request_id, e);
+            return unencrypted_reject("invalid SignRequestPayload protobuf".to_string());
+        }
+    };
+
+    // Verify blinded key_tag matches decrypted key_blob (prevents coordinator/relay tag spoofing)
+    if derive_key_routing_tag(identities_key, &payload.key_blob).as_slice() != req.key_tag.as_slice()
+    {
+        return unencrypted_reject("key_tag does not match decrypted key_blob".to_string());
+    }
+
+    // Verify decrypted ProcessContext.hostname matches authenticated relay_grant.node_id
+    if let Some(ref pc) = payload.process_context {
+        if pc.hostname != relay_grant.node_id {
+            return unencrypted_reject(format!(
+                "decrypted hostname {:?} does not match relay grant node_id {:?}",
+                pc.hostname, relay_grant.node_id
+            ));
+        }
+    }
+
+    let relay_node_id = relay_grant.node_id.clone();
+    let reply_kem_pk = payload.relay_reply_kem_pubkey.clone();
+    let decrypted_req = SignRequest {
+        request_id: req.request_id.clone(),
+        timestamp_unix_ms: req.timestamp_unix_ms,
+        key_blob: payload.key_blob,
+        data: payload.data,
+        flags: payload.flags,
+        process_context: payload.process_context,
+        ssh_auth_context: payload.ssh_auth_context,
+        relay_grant: req.relay_grant.clone(),
+        relay_signature: req.relay_signature.clone(),
+        auth: None,
+        key_tag: req.key_tag.clone(),
+        encrypted_payload: None,
+    };
+
     // 2. Evaluate 15-minute session trust rules or prompt the user
-    let approved = if policy.check_auto_approved(&req) {
+    let approved = if policy.check_auto_approved(&decrypted_req) {
         tracing::info!(
             "Auto-approved SignRequest {} via active 15m session trust rule",
             request_id
@@ -1383,51 +1595,62 @@ pub async fn handle_incoming_sign_request(
         true
     } else {
         let known_keys = local_agent.list_filtered_keys().await.unwrap_or_default();
-        let details = PromptDetails::from_request(&req, &known_keys);
+        let details = PromptDetails::from_request(&decrypted_req, &known_keys);
         let decision = prompter.prompt_user(details, cancel_rx.clone()).await;
 
         if cancel_rx.borrow().is_some() {
-            return SignResponse {
+            return seal_signed_response(
                 request_id,
-                approved: false,
-                signature_blob: Vec::new(),
-                error_message: "request canceled".to_string(),
-                handled_by_node_id,
-            };
+                &relay_node_id,
+                &reply_kem_pk,
+                cfg,
+                false,
+                Vec::new(),
+                "request canceled".to_string(),
+            );
         }
 
-        policy.record_decision(&req, decision);
+        policy.record_decision(&decrypted_req, decision);
         decision != ApprovalDecision::Deny
     };
 
     if !approved {
-        return SignResponse {
+        return seal_signed_response(
             request_id,
-            approved: false,
-            signature_blob: Vec::new(),
-            error_message: "request denied by user".to_string(),
-            handled_by_node_id,
-        };
+            &relay_node_id,
+            &reply_kem_pk,
+            cfg,
+            false,
+            Vec::new(),
+            "request denied by user".to_string(),
+        );
     }
 
     // 3. Bridge approved request to local OS SSH agent
-    match local_agent.sign(&req.key_blob, &req.data, req.flags).await {
-        Ok(signature_blob) => SignResponse {
+    match local_agent
+        .sign(&decrypted_req.key_blob, &decrypted_req.data, decrypted_req.flags)
+        .await
+    {
+        Ok(signature_blob) => seal_signed_response(
             request_id,
-            approved: true,
+            &relay_node_id,
+            &reply_kem_pk,
+            cfg,
+            true,
             signature_blob,
-            error_message: String::new(),
-            handled_by_node_id,
-        },
+            String::new(),
+        ),
         Err(e) => {
             tracing::warn!("Local SSH agent signing failed for {}: {}", request_id, e);
-            SignResponse {
+            seal_signed_response(
                 request_id,
-                approved: false,
-                signature_blob: Vec::new(),
-                error_message: format!("local SSH agent error: {e}"),
-                handled_by_node_id,
-            }
+                &relay_node_id,
+                &reply_kem_pk,
+                cfg,
+                false,
+                Vec::new(),
+                format!("local SSH agent error: {e}"),
+            )
         }
     }
 }

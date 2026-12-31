@@ -920,6 +920,35 @@ unsafe fn set_dlg_item_string(hwnd: HWND, id: i32, text: &str) {
 }
 
 pub unsafe fn copy_to_clipboard(owner: HWND, text: &str) -> bool {
+    copy_to_clipboard_inner(owner, text, false)
+}
+
+/// Copies a sensitive secret (`scu2_`, `sc2_`, `.rk_`) to the Windows clipboard while excluding it
+/// from Clipboard History, Cloud Sync, and clipboard monitoring tools.
+pub unsafe fn copy_secret_to_clipboard(owner: HWND, text: &str) -> bool {
+    copy_to_clipboard_inner(owner, text, true)
+}
+
+unsafe fn set_clipboard_dword_format(name: &str, value: u32) {
+    let fmt_name = to_wide(name);
+    let fmt = windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(fmt_name.as_ptr());
+    if fmt == 0 {
+        return;
+    }
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>());
+    if hmem.is_null() {
+        return;
+    }
+    let dst = GlobalLock(hmem) as *mut u32;
+    if dst.is_null() {
+        return;
+    }
+    *dst = value;
+    GlobalUnlock(hmem);
+    let _ = SetClipboardData(fmt, hmem);
+}
+
+unsafe fn copy_to_clipboard_inner(owner: HWND, text: &str, conceal: bool) -> bool {
     if OpenClipboard(owner) == 0 {
         return false;
     }
@@ -939,6 +968,11 @@ pub unsafe fn copy_to_clipboard(owner: HWND, text: &str) -> bool {
     std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
     GlobalUnlock(hmem);
     let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+    if ok && conceal {
+        set_clipboard_dword_format("CanIncludeInClipboardHistory", 0);
+        set_clipboard_dword_format("CanUploadDataToCloudClipboard", 0);
+        set_clipboard_dword_format("ExcludeClipboardContentFromMonitorProcessing", 0);
+    }
     CloseClipboard();
     ok
 }
@@ -2418,7 +2452,7 @@ unsafe extern "system" fn bundle_wnd_proc(
                         if format_root_key_allowlist().is_some() {
                             match export_user_root_key(None) {
                                 Ok(tok) => {
-                                    if copy_to_clipboard(hwnd, &tok) {
+                                    if copy_secret_to_clipboard(hwnd, &tok) {
                                         set_dlg_item_string(
                                             hwnd,
                                             ID_STYLE_FOOTER_STATUS,
@@ -2551,7 +2585,7 @@ unsafe extern "system" fn bundle_wnd_proc(
                                 };
                                 set_dlg_item_string(hwnd, ID_BUNDLE_TOKEN_OUT_EDIT, &token);
                                 set_dlg_item_string(hwnd, ID_BUNDLE_CMD_OUT_EDIT, &cli_cmd);
-                                let _ = copy_to_clipboard(hwnd, &cli_cmd);
+                                let _ = copy_secret_to_clipboard(hwnd, &cli_cmd);
                                 set_dlg_item_string(
                                     hwnd,
                                     ID_STYLE_FOOTER_STATUS,
@@ -2572,17 +2606,17 @@ unsafe extern "system" fn bundle_wnd_proc(
                     }
                     ID_BUNDLE_BTN_COPY_TOKEN => {
                         let tok = get_dlg_item_string(hwnd, ID_BUNDLE_TOKEN_OUT_EDIT);
-                        if !tok.is_empty() && copy_to_clipboard(hwnd, &tok) {
+                        if !tok.is_empty() && copy_secret_to_clipboard(hwnd, &tok) {
                             set_dlg_item_string(
                                 hwnd,
                                 ID_STYLE_FOOTER_STATUS,
-                                "Copied sc1_ bundle token to clipboard!",
+                                "Copied sc2_ bundle token to clipboard!",
                             );
                         }
                     }
                     ID_BUNDLE_BTN_COPY_CMD => {
                         let cmd = get_dlg_item_string(hwnd, ID_BUNDLE_CMD_OUT_EDIT);
-                        if !cmd.is_empty() && copy_to_clipboard(hwnd, &cmd) {
+                        if !cmd.is_empty() && copy_secret_to_clipboard(hwnd, &cmd) {
                             set_dlg_item_string(
                                 hwnd,
                                 ID_STYLE_FOOTER_STATUS,

@@ -32,6 +32,7 @@ pub struct TraySharedContext {
     pub agent_socket_override: Option<String>,
     pub config_dir: PathBuf,
     pub active_config: Mutex<Option<ClientConfig>>,
+    pub zellij_dashboard_url: Mutex<Option<String>>,
     pub local_agent: Arc<LocalAgentConnector>,
     pub force_active_flag: Arc<AtomicBool>,
     pub connected_count: Arc<AtomicUsize>,
@@ -106,6 +107,8 @@ struct StatusBarWidgets {
     bundle_action_item: Retained<NSMenuItem>,
     recovery_action_item: Retained<NSMenuItem>,
     force_active_item: Retained<NSMenuItem>,
+    logout_action_item: Retained<NSMenuItem>,
+    delete_account_item: Retained<NSMenuItem>,
     _menu_target: Retained<SshcastMenuTarget>,
 }
 
@@ -163,6 +166,8 @@ fn refresh_status_bar_widgets(mtm: MainThreadMarker) {
             w.bundle_action_item.setEnabled(is_enrolled && has_root_key);
             w.recovery_action_item.setEnabled(is_enrolled && has_root_key);
             w.force_active_item.setEnabled(is_enrolled);
+            w.logout_action_item.setEnabled(is_enrolled);
+            w.delete_account_item.setEnabled(is_enrolled && has_root_key);
             w.force_active_item.setState(if force_active {
                 NSControlStateValueOn
             } else {
@@ -194,6 +199,24 @@ pub fn reload_tray_configuration() {
             refresh_status_bar_widgets(mtm);
         });
     }
+}
+
+pub fn clear_tray_configuration() {
+    let Some(ctx) = get_tray_context() else {
+        return;
+    };
+    if let Ok(mut guard) = ctx.active_config.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = ctx.zellij_dashboard_url.lock() {
+        *guard = None;
+    }
+    ctx.connected_count.store(0, Ordering::SeqCst);
+    let next_gen = (*ctx.reload_tx.borrow()).wrapping_add(1);
+    let _ = ctx.reload_tx.send(next_gen);
+    run_on_main_async(|mtm| {
+        refresh_status_bar_widgets(mtm);
+    });
 }
 
 /// Displays a native macOS error alert modal.
@@ -765,11 +788,17 @@ define_class!(
     impl SshcastMenuTarget {
         #[unsafe(method(onZellijDashboard:))]
         fn on_zellij_dashboard(&self, _sender: Option<&AnyObject>) {
-            let port = get_tray_context()
-                .and_then(|ctx| ctx.current_config())
-                .map(|c| c.zellij_listen_port)
-                .unwrap_or(18080);
-            crate::zellij_proxy::open_zellij_dashboard_in_browser(port);
+            if let Some(url) = get_tray_context()
+                .and_then(|ctx| ctx.zellij_dashboard_url.lock().ok().and_then(|g| g.clone()))
+            {
+                crate::zellij_proxy::open_zellij_dashboard_url(&url);
+            } else {
+                let port = get_tray_context()
+                    .and_then(|ctx| ctx.current_config())
+                    .map(|c| c.zellij_listen_port)
+                    .unwrap_or(18080);
+                crate::zellij_proxy::open_zellij_dashboard_in_browser(port);
+            }
         }
 
         #[unsafe(method(onStatusDialog:))]
@@ -821,6 +850,103 @@ define_class!(
                     .arg(&ctx.config_dir)
                     .spawn();
             }
+        }
+
+        #[unsafe(method(onLogoutWipe:))]
+        fn on_logout_wipe(&self, _sender: Option<&AnyObject>) {
+            let Some(ctx) = get_tray_context() else {
+                return;
+            };
+            let confirmed = confirm_action_dialog(
+                "Sign Out & Wipe Local Data",
+                "Delete local Sshcast config and key files on this Mac?",
+                "This removes client.toml and user_key.toml from your local config directory.",
+                "Sign Out & Wipe",
+            );
+            if confirmed {
+                let key_path = ctx
+                    .config_path
+                    .as_deref()
+                    .and_then(|p| p.parent().map(|d| d.join("user_key.toml")));
+                let _ = crate::config::wipe_local_config_files(
+                    ctx.config_path.as_deref(),
+                    key_path.as_deref(),
+                );
+                clear_tray_configuration();
+            }
+        }
+
+        #[unsafe(method(onDeleteAccount:))]
+        fn on_delete_account(&self, _sender: Option<&AnyObject>) {
+            let Some(ctx) = get_tray_context() else {
+                return;
+            };
+            let Some(cfg) = ctx.current_config() else {
+                return;
+            };
+            let key_path = cfg
+                .config_path
+                .as_deref()
+                .and_then(|p| p.parent().map(|d| d.join("user_key.toml")));
+            let Ok(user_sk) = crate::enroll::load_user_signing_key(key_path.as_deref()) else {
+                show_tray_error_dialog(
+                    "Delete Account",
+                    "Local user root key required",
+                    "This workstation does not hold user_key.toml. Delete from a primary workstation or email privacy@sshcast.net.",
+                );
+                return;
+            };
+            let Some(op_url) = crate::operator::resolve_operator_url(
+                cfg.operator_url.as_deref(),
+                &cfg.servers,
+            ) else {
+                show_tray_error_dialog(
+                    "Delete Account",
+                    "Operator URL not configured",
+                    "Could not discover operator URL. Use `sshcast-client delete-account --operator https://...` or email privacy@sshcast.net.",
+                );
+                return;
+            };
+            let confirmed = confirm_action_dialog(
+                "Delete Sshcast Account",
+                &format!("Permanently delete account {} on {}?", cfg.grant.user_id, op_url),
+                "Cascades recovery vault & pairing requests and wipes local config/key files. Existing UserCerts expire within 7 days; backups roll off within 30 days.",
+                "Delete Account",
+            );
+            if !confirmed {
+                return;
+            }
+            let cfg_path = ctx.config_path.clone();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                let res = match rt {
+                    Ok(rt) => rt.block_on(crate::operator::delete_account_http(
+                        &op_url,
+                        &cfg.grant,
+                        &cfg.node_signing_key,
+                        &user_sk,
+                    )),
+                    Err(e) => Err(e.into()),
+                };
+                match res {
+                    Ok(()) => {
+                        let _ = crate::config::wipe_local_config_files(
+                            cfg_path.as_deref(),
+                            key_path.as_deref(),
+                        );
+                        clear_tray_configuration();
+                    }
+                    Err(e) => {
+                        show_tray_error_dialog(
+                            "Delete Account Failed",
+                            "Could not delete account",
+                            &format!("{e:#}\n\nFor suspended accounts or assistance, contact privacy@sshcast.net."),
+                        );
+                    }
+                }
+            });
         }
 
         #[unsafe(method(onQuit:))]
@@ -892,6 +1018,7 @@ pub fn run_macos_tray_loop(
         agent_socket_override,
         config_dir,
         active_config: Mutex::new(initial_cfg),
+        zellij_dashboard_url: Mutex::new(None),
         local_agent,
         force_active_flag,
         connected_count,
@@ -993,6 +1120,10 @@ pub fn run_macos_tray_loop(
     let force_active_item =
         make_action_item("Force Active Workstation", sel!(onToggleForceActive:), "");
     let _open_cfg_item = make_action_item("Open Config Folder", sel!(onOpenConfigDir:), "");
+    let logout_action_item =
+        make_action_item("Sign Out & Wipe Local Data...", sel!(onLogoutWipe:), "");
+    let delete_account_item =
+        make_action_item("Delete Account...", sel!(onDeleteAccount:), "");
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -1011,6 +1142,8 @@ pub fn run_macos_tray_loop(
             bundle_action_item,
             recovery_action_item,
             force_active_item,
+            logout_action_item,
+            delete_account_item,
             _menu_target: menu_target,
         });
     });

@@ -3518,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "sshcast-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -3568,12 +3568,13 @@ dependencies = [
 
 [[package]]
 name = "sshcast-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
  "hex",
  "ml-dsa",
+ "ml-kem",
  "p384",
  "p521",
  "prost",
@@ -3581,8 +3582,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.21",
  "tonic",
+ "zeroize",
 ]
 
 [[package]]

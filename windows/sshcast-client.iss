@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 #ifndef DistDir
   #define DistDir "dist"
@@ -194,8 +194,41 @@ begin
   end;
 end;
 
+function InitializeUninstall(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := True;
+  if CheckForMutexes('net.sshcast.client.tray,Local\net.sshcast.client.tray') then
+  begin
+    Exec('taskkill.exe', '/F /IM sshcast-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(300);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ConfigDir: string;
 begin
   if CurUninstallStep = usPostUninstall then
+  begin
     RemoveDirFromUserPath(ExpandConstant('{app}'));
+    if not UninstallSilent then
+    begin
+      ConfigDir := ExpandConstant('{userprofile}\.config\sshcast');
+      if DirExists(ConfigDir) then
+      begin
+        if MsgBox(
+          'Do you also want to delete your local Sshcast identity and configuration files in:' + #13#10 +
+          ConfigDir + #13#10 + #13#10 +
+          'Choose No to keep your enrollment identity for future reinstalls.',
+          mbConfirmation,
+          MB_YESNO or MB_DEFBUTTON2
+        ) = IDYES then
+        begin
+          DelTree(ConfigDir, True, True, True);
+        end;
+      end;
+    end;
+  end;
 end;

@@ -1,5 +1,8 @@
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use prost::Message;
 use sshcast_proto::crypto::{format_user_pubkey_token, parse_pubkey_token, IdentitySigningKey};
-use sshcast_client::config::{ClientConfig, KeyFilterConfig};
+use sshcast_client::config::{wipe_local_config_files, ClientConfig, KeyFilterConfig};
 use sshcast_client::coordinator::{handle_incoming_sign_request, WorkstationManager};
 use sshcast_client::enroll::{
     decode_enrollment_bundle_token, encode_enrollment_bundle_token, export_user_root_key,
@@ -18,8 +21,18 @@ use sshcast_client::zellij_proxy::{
 };
 use sshcast_proto::bundle::EnrollmentBundle;
 use sshcast_proto::crypto::{
-    sign_node_grant, sign_sign_request, verify_node_auth, verify_zellij_tunnel_frame,
-    DEFAULT_MAX_CLOCK_SKEW_MS,
+    sign_node_grant, sign_relay_zellij_status, sign_sign_request, sign_zellij_tunnel_frame,
+    verify_node_auth, verify_relay_zellij_status, verify_sign_response,
+    verify_zellij_tunnel_frame, DEFAULT_MAX_CLOCK_SKEW_MS,
+};
+use sshcast_proto::e2ee::{
+    derive_key_routing_tag, derive_user_e2ee_keys, hybrid_kem_encapsulate, identities_aad,
+    open_symmetric_envelope, seal_hybrid_envelope, sign_request_aad, sign_response_aad,
+    zellij_status_aad, HybridKemKeypair,
+};
+use sshcast_proto::p2p::{
+    derive_zellij_tunnel_keys, open_zellij_tunnel_frame, seal_zellij_tunnel_frame, ZellijOpenAck,
+    ZellijOpenInit, ZELLIJ_DIR_C2R, ZELLIJ_DIR_R2C,
 };
 use sshcast_proto::ssh::parse_public_key_blob;
 use sshcast_proto::v1::client_stream_message::Payload as ClientPayload;
@@ -27,8 +40,9 @@ use sshcast_proto::v1::server_stream_message::Payload as ServerPayload;
 use sshcast_proto::v1::sshcast_service_server::{SshcastService, SshcastServiceServer};
 use sshcast_proto::v1::{
     ClientStreamMessage, GetIdentitiesRequest, GetIdentitiesResponse, NodeGrant, NodeRole,
-    ProcessAncestor, ProcessContext, RelayStreamMessage, RelayZellijStatus, ServerStreamMessage,
-    ServerToRelayMessage, SignAck, SignRequest, SignResponse, SshAuthContext, WorkstationStatus,
+    ProcessAncestor, ProcessContext, PublicKeyListPayload, RelayStreamMessage, RelayZellijStatus,
+    RelayZellijStatusPayload, ServerStreamMessage, ServerToRelayMessage, SignAck, SignRequest,
+    SignRequestPayload, SignResponse, SignResponsePayload, SshAuthContext, WorkstationStatus,
     ZellijFrameType, ZellijHostList, ZellijSessionInfo, ZellijTunnelFrame,
 };
 use std::pin::Pin;
@@ -287,6 +301,8 @@ fn test_key_filtering_and_15m_policy_engine() {
         relay_grant: None,
         relay_signature: Vec::new(),
         auth: None,
+        key_tag: Vec::new(),
+        encrypted_payload: None,
     };
 
     assert!(!policy.check_auto_approved_at(&scp_req, t0));
@@ -450,6 +466,7 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
         .as_secs();
     let now_ms = now_sec * 1000;
 
+    let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
     let mut relay_grant = NodeGrant {
         user_id: String::new(),
         user_pubkey: Vec::new(),
@@ -460,6 +477,7 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: None,
+        user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut relay_grant, &user_sk);
 
@@ -473,6 +491,7 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: None,
+        user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut client_grant, &user_sk);
 
@@ -480,9 +499,9 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
     write_ssh_bytes(&mut k1_blob, b"ssh-ed25519");
     write_ssh_bytes(&mut k1_blob, &[0x11; 32]);
 
-    let mut valid_sign_req = SignRequest {
-        request_id: "req-e2e-100".to_string(),
-        timestamp_unix_ms: now_ms,
+    let key_tag = derive_key_routing_tag(&e2ee.identities_key, &k1_blob).to_vec();
+    let reply_kp = HybridKemKeypair::generate();
+    let req_payload = SignRequestPayload {
         key_blob: k1_blob.clone(),
         data: b"ssh-challenge-data".to_vec(),
         flags: 0,
@@ -502,15 +521,44 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
             pubkey_algorithm: "ssh-ed25519".to_string(),
             session_id: vec![0xaa, 0xbb],
         }),
+        relay_reply_kem_pubkey: reply_kp.public_key_bytes(),
+    };
+    let req_aad = sign_request_aad(
+        "req-e2e-100",
+        now_ms,
+        "server-x.infra.local",
+        &relay_grant.user_pubkey,
+        &key_tag,
+    );
+    let req_env = seal_hybrid_envelope(
+        e2ee.user_enc_keypair.public_key_slice(),
+        &req_aad,
+        &req_payload.encode_to_vec(),
+    )
+    .unwrap();
+    let mut valid_sign_req = SignRequest {
+        request_id: "req-e2e-100".to_string(),
+        timestamp_unix_ms: now_ms,
+        key_blob: Vec::new(),
+        data: Vec::new(),
+        flags: 0,
+        process_context: None,
+        ssh_auth_context: None,
         relay_grant: Some(relay_grant),
         relay_signature: Vec::new(),
         auth: None,
+        key_tag: key_tag.clone(),
+        encrypted_payload: Some(req_env),
     };
     sign_sign_request(&mut valid_sign_req, &relay_sk).unwrap();
 
-    // 1. Verify that tampering with the challenge data or hostname is caught by handle_incoming_sign_request!
+    // 1. Verify that tampering with the encrypted challenge payload is caught by handle_incoming_sign_request!
     let mut tampered_req = valid_sign_req.clone();
-    tampered_req.data = b"attacker-tampered-challenge".to_vec();
+    tampered_req
+        .encrypted_payload
+        .as_mut()
+        .unwrap()
+        .ciphertext[0] ^= 0xff;
 
     let connector = Arc::new(LocalAgentConnector::new(
         Some(agent_endpoint.clone()),
@@ -528,12 +576,18 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
         servers: vec!["http://127.0.0.1:1".to_string()],
         node_signing_key: client_sk.clone(),
         grant: client_grant.clone(),
+        user_enc_seed: Some(e2ee.user_enc_seed.clone()),
+        user_enc_keypair: Some(e2ee.user_enc_keypair.clone()),
+        identities_key: Some(e2ee.identities_key.clone()),
         local_agent_socket: Some(agent_endpoint.clone()),
         heartbeat_interval_secs: 25,
         force_active: true,
+        report_presence: true,
+        enable_pairing_poll: false,
         key_filter: KeyFilterConfig::default(),
         zellij_listen_port: 0,
         stun_servers: Vec::new(),
+        dns_servers: Vec::new(),
         ssh_key_files: Vec::new(),
         ssh_keys_inline: Vec::new(),
         disable_os_agent: false,
@@ -580,10 +634,15 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
     let cfg = ClientConfig {
         servers: vec![format!("http://{}", addr)],
         node_signing_key: client_sk,
-        grant: client_grant,
+        grant: client_grant.clone(),
+        user_enc_seed: Some(e2ee.user_enc_seed.clone()),
+        user_enc_keypair: Some(e2ee.user_enc_keypair.clone()),
+        identities_key: Some(e2ee.identities_key.clone()),
         local_agent_socket: Some(agent_endpoint),
         heartbeat_interval_secs: 25,
         force_active: true,
+        report_presence: true,
+        enable_pairing_poll: false,
         key_filter: KeyFilterConfig {
             allowed_fingerprints: Vec::new(),
             allowed_comment_substrings: vec!["workstation".to_string()],
@@ -591,6 +650,7 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
         },
         zellij_listen_port: 0,
         stun_servers: Vec::new(),
+        dns_servers: Vec::new(),
         ssh_key_files: Vec::new(),
         ssh_keys_inline: Vec::new(),
         disable_os_agent: false,
@@ -608,14 +668,20 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
     let manager = WorkstationManager::new(cfg, connector, policy, prompter_trait);
     let manager_handle = tokio::spawn(async move { manager.run(shutdown_rx).await });
 
-    // Verify WorkstationStatus reported only the 1 filtered key ("pavel@workstation")
+    // Verify encrypted WorkstationStatus reported only the 1 filtered key ("pavel@workstation")
     let status = tokio::time::timeout(Duration::from_secs(3), status_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert!(status.force_active);
-    assert_eq!(status.keys.len(), 1);
-    assert_eq!(status.keys[0].comment, "pavel@workstation");
+    assert!(status.keys.is_empty());
+    assert_eq!(status.key_tags, vec![key_tag]);
+    let enc_keys = status.encrypted_keys.as_ref().unwrap();
+    let status_aad = identities_aad(&client_grant.user_pubkey, "workstation-1");
+    let status_pt = open_symmetric_envelope(&e2ee.identities_key, enc_keys, &status_aad).unwrap();
+    let decoded_keys = PublicKeyListPayload::decode(status_pt.as_slice()).unwrap();
+    assert_eq!(decoded_keys.keys.len(), 1);
+    assert_eq!(decoded_keys.keys[0].comment, "pavel@workstation");
 
     // Verify immediate SignAck arrived
     let ack = tokio::time::timeout(Duration::from_secs(3), ack_rx.recv())
@@ -624,15 +690,29 @@ async fn test_workstation_stream_end_to_end_verification_sign_ack_and_local_agen
         .unwrap();
     assert_eq!(ack.request_id, "req-e2e-100");
 
-    // Verify approved SignResponse arrived with the signature from the local OS SSH agent
+    // Verify encrypted & signed SignResponse arrived with the signature from the local OS SSH agent
     let resp = tokio::time::timeout(Duration::from_secs(3), resp_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(resp.request_id, "req-e2e-100");
-    assert!(resp.approved);
-    assert_eq!(resp.signature_blob, b"local-os-agent-ed25519-sig");
-    assert_eq!(resp.handled_by_node_id, "workstation-1");
+    verify_sign_response(&resp, now_sec).unwrap();
+    assert!(!resp.approved);
+    assert!(resp.signature_blob.is_empty());
+    assert!(resp.error_message.is_empty());
+    let resp_aad = sign_response_aad(
+        "req-e2e-100",
+        "server-x.infra.local",
+        "workstation-1",
+        &client_grant.user_pubkey,
+    );
+    let resp_pt = reply_kp
+        .open_hybrid_envelope(resp.encrypted_payload.as_ref().unwrap(), &resp_aad)
+        .unwrap();
+    let resp_payload = SignResponsePayload::decode(resp_pt.as_slice()).unwrap();
+    assert!(resp_payload.approved);
+    assert_eq!(resp_payload.signature_blob, b"local-os-agent-ed25519-sig");
+    assert_eq!(resp_payload.handled_by_node_id, "workstation-1");
     assert_eq!(counting_prompter.calls.load(Ordering::SeqCst), 1);
 
     let _ = shutdown_tx.send(true);
@@ -657,6 +737,8 @@ async fn test_zellij_local_proxy_dashboard_redirect_and_tunnel() {
 
     let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x60; 48]);
     let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x61; 48]);
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x62; 48]);
+    let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -672,19 +754,40 @@ async fn test_zellij_local_proxy_dashboard_redirect_and_tunnel() {
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: None,
+        user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut client_grant, &user_sk);
+
+    let mut relay_grant = NodeGrant {
+        user_id: String::new(),
+        user_pubkey: Vec::new(),
+        node_id: "sunduk.infra.local".to_string(),
+        role: NodeRole::Relay as i32,
+        node_pubkey: relay_sk.public_key_bytes(),
+        issued_at_unix_sec: now_sec - 60,
+        expires_at_unix_sec: 0,
+        user_signature: Vec::new(),
+        user_cert: None,
+        user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
+    };
+    sign_node_grant(&mut relay_grant, &user_sk);
 
     let cfg = ClientConfig {
         servers: vec!["http://127.0.0.1:1".to_string()],
         node_signing_key: client_sk,
         grant: client_grant.clone(),
+        user_enc_seed: Some(e2ee.user_enc_seed.clone()),
+        user_enc_keypair: Some(e2ee.user_enc_keypair.clone()),
+        identities_key: Some(e2ee.identities_key.clone()),
         local_agent_socket: None,
         heartbeat_interval_secs: 25,
         force_active: true,
+        report_presence: true,
+        enable_pairing_poll: false,
         key_filter: KeyFilterConfig::default(),
         zellij_listen_port: 18080,
         stun_servers: Vec::new(),
+        dns_servers: Vec::new(),
         ssh_key_files: Vec::new(),
         ssh_keys_inline: Vec::new(),
         disable_os_agent: false,
@@ -692,19 +795,54 @@ async fn test_zellij_local_proxy_dashboard_redirect_and_tunnel() {
         config_path: None,
     };
 
+    // Exercise v3 E2EE RelayZellijStatus seal/sign/verify/open before populating hub cache.
+    let updated_ms = now_sec * 1000;
+    let status_payload = RelayZellijStatusPayload {
+        zellij_enabled: true,
+        sessions: vec![ZellijSessionInfo {
+            name: "dev-session".to_string(),
+            created_info: "Created 5m ago".to_string(),
+            exited: false,
+        }],
+    };
+    let z_aad = zellij_status_aad("sunduk.infra.local", &relay_grant.user_pubkey, updated_ms);
+    let z_env = seal_hybrid_envelope(
+        e2ee.user_enc_keypair.public_key_slice(),
+        &z_aad,
+        &status_payload.encode_to_vec(),
+    )
+    .unwrap();
+    let mut sealed_status = RelayZellijStatus {
+        node_id: "sunduk.infra.local".to_string(),
+        zellij_enabled: false,
+        sessions: Vec::new(),
+        updated_at_unix_ms: updated_ms,
+        encrypted_status: Some(z_env),
+        relay_grant: Some(relay_grant.clone()),
+        relay_signature: Vec::new(),
+    };
+    sign_relay_zellij_status(&mut sealed_status, &relay_sk).unwrap();
+    verify_relay_zellij_status(&sealed_status, now_sec).unwrap();
+    let opened_pt = e2ee
+        .user_enc_keypair
+        .open_hybrid_envelope(sealed_status.encrypted_status.as_ref().unwrap(), &z_aad)
+        .unwrap();
+    let opened_payload = RelayZellijStatusPayload::decode(opened_pt.as_slice()).unwrap();
+
     let hub = Arc::new(ZellijProxyHub::new(cfg));
+    let auth_tok = hub.proxy_auth_token().to_string();
+    let cookie_hdr = format!("Cookie: sshcast_zellij_auth={auth_tok}\r\n");
     let (coord_tx, mut coord_rx) = mpsc::channel(32);
     hub.register_coordinator_sender(coord_tx).await;
     hub.update_host_list(ZellijHostList {
         hosts: vec![RelayZellijStatus {
-            node_id: "sunduk.infra.local".to_string(),
-            zellij_enabled: true,
-            sessions: vec![ZellijSessionInfo {
-                name: "dev-session".to_string(),
-                created_info: "Created 5m ago".to_string(),
-                exited: false,
-            }],
-            updated_at_unix_ms: now_sec * 1000,
+            node_id: sealed_status.node_id,
+            zellij_enabled: opened_payload.zellij_enabled,
+            sessions: opened_payload.sessions,
+            updated_at_unix_ms: sealed_status.updated_at_unix_ms,
+            encrypted_status: None,
+            relay_grant: Some(relay_grant.clone()),
+            relay_signature: Vec::new(),
         }],
     })
     .await;
@@ -717,11 +855,11 @@ async fn test_zellij_local_proxy_dashboard_redirect_and_tunnel() {
         let _ = serve_zellij_proxy_with_listener(listener, hub_for_srv, shutdown_rx).await;
     });
 
-    // 1. GET http://localhost:<port>/ -> 200 OK Dashboard containing sunduk.infra.local and dev-session
+    // 1. GET http://localhost:<port>/ with session cookie -> 200 OK Dashboard containing sunduk.infra.local and dev-session
     let mut s1 = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
     s1.write_all(
         format!(
-            "GET / HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost:{}\r\n{cookie_hdr}Connection: close\r\n\r\n",
             proxy_addr.port()
         )
         .as_bytes(),
@@ -735,11 +873,11 @@ async fn test_zellij_local_proxy_dashboard_redirect_and_tunnel() {
     assert!(r1_str.contains("sunduk.infra.local"));
     assert!(r1_str.contains("dev-session"));
 
-    // 2. GET http://localhost:<port>/sunduk/dev-session -> 302 Redirect to http://sunduk.localhost:<port>/dev-session
+    // 2. GET http://localhost:<port>/sunduk/dev-session -> 302 Redirect to http://sunduk.localhost:<port>/dev-session?token=<tok>
     let mut s2 = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
     s2.write_all(
         format!(
-            "GET /sunduk/dev-session HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+            "GET /sunduk/dev-session HTTP/1.1\r\nHost: localhost:{}\r\n{cookie_hdr}Connection: close\r\n\r\n",
             proxy_addr.port()
         )
         .as_bytes(),
@@ -751,54 +889,136 @@ async fn test_zellij_local_proxy_dashboard_redirect_and_tunnel() {
     let r2_str = String::from_utf8_lossy(&r2);
     assert!(r2_str.starts_with("HTTP/1.1 302 Found"));
     assert!(r2_str.contains(&format!(
-        "Location: http://sunduk.localhost:{}/dev-session",
+        "Location: http://sunduk.localhost:{}/dev-session?token={auth_tok}",
         proxy_addr.port()
     )));
 
-    // 3. GET http://sunduk.localhost:<port>/dev-session -> Tunnels via signed ZellijTunnelFrame (OPEN -> DATA -> CLOSE)
+    // 3. GET http://sunduk.localhost:<port>/dev-session -> v3 Tunnel (OPEN -> signed OPEN_ACK -> AEAD DATA -> CLOSE with seq)
     let hub_for_reply = Arc::clone(&hub);
     let user_pubkey = client_grant.user_pubkey.clone();
+    let relay_grant_reply = relay_grant;
+    let relay_sk_reply = relay_sk;
     tokio::spawn(async move {
-        while let Some(msg) = coord_rx.recv().await {
+        let open_frame = loop {
+            let Some(msg) = coord_rx.recv().await else {
+                panic!("coord_rx closed before OPEN");
+            };
             if let Some(ClientPayload::ZellijFrame(frame)) = msg.payload {
                 if frame.frame_type == ZellijFrameType::Open as i32 {
-                    verify_zellij_tunnel_frame(&frame, NodeRole::Client, &user_pubkey, now_sec)
-                        .unwrap();
-                    assert_eq!(frame.relay_node_id, "sunduk.infra.local");
-                    hub_for_reply
-                        .handle_incoming_frame(ZellijTunnelFrame {
-                            tunnel_id: frame.tunnel_id.clone(),
-                            relay_node_id: "sunduk.infra.local".to_string(),
-                            client_node_id: "workstation-1".to_string(),
-                            frame_type: ZellijFrameType::Data as i32,
-                            payload: b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\nZELLIJ_WEB_OK!".to_vec(),
-                            error_message: String::new(),
-                            sender_grant: None,
-                            sender_signature: Vec::new(),
-                        })
-                        .await;
-                    hub_for_reply
-                        .handle_incoming_frame(ZellijTunnelFrame {
-                            tunnel_id: frame.tunnel_id,
-                            relay_node_id: "sunduk.infra.local".to_string(),
-                            client_node_id: "workstation-1".to_string(),
-                            frame_type: ZellijFrameType::Close as i32,
-                            payload: Vec::new(),
-                            error_message: String::new(),
-                            sender_grant: None,
-                            sender_signature: Vec::new(),
-                        })
-                        .await;
-                    break;
+                    break frame;
                 }
             }
-        }
+        };
+        verify_zellij_tunnel_frame(&open_frame, NodeRole::Client, &user_pubkey, now_sec).unwrap();
+        assert_eq!(open_frame.relay_node_id, "sunduk.infra.local");
+
+        let open_init = ZellijOpenInit::from_bytes(&open_frame.payload).unwrap();
+        let client_eph_pk = URL_SAFE_NO_PAD
+            .decode(open_init.client_eph_kem_pubkey_b64.trim_end_matches('='))
+            .unwrap();
+        let client_salt = URL_SAFE_NO_PAD
+            .decode(open_init.client_salt_b64.trim_end_matches('='))
+            .unwrap();
+        let (encap, shared_secret) = hybrid_kem_encapsulate(&client_eph_pk).unwrap();
+        let relay_salt = [0x55u8; 32];
+        let ack_body = ZellijOpenAck {
+            relay_kem_encapsulation_b64: URL_SAFE_NO_PAD.encode(&encap),
+            relay_salt_b64: URL_SAFE_NO_PAD.encode(relay_salt),
+        };
+        let mut ack_frame = ZellijTunnelFrame {
+            tunnel_id: open_frame.tunnel_id.clone(),
+            relay_node_id: "sunduk.infra.local".to_string(),
+            client_node_id: "workstation-1".to_string(),
+            frame_type: ZellijFrameType::OpenAck as i32,
+            payload: ack_body.to_bytes(),
+            error_message: String::new(),
+            sender_grant: Some(relay_grant_reply),
+            sender_signature: Vec::new(),
+            seq: 0,
+        };
+        sign_zellij_tunnel_frame(&mut ack_frame, &relay_sk_reply).unwrap();
+        let (c2r_key, r2c_key) = derive_zellij_tunnel_keys(
+            &open_frame.tunnel_id,
+            "workstation-1",
+            "sunduk.infra.local",
+            &shared_secret,
+            &open_frame.sender_signature,
+            &ack_frame.sender_signature,
+            &client_salt,
+            &relay_salt,
+        );
+        hub_for_reply.handle_incoming_frame(ack_frame).await;
+
+        let req_data_frame = loop {
+            let Some(msg) = coord_rx.recv().await else {
+                panic!("coord_rx closed before DATA");
+            };
+            if let Some(ClientPayload::ZellijFrame(frame)) = msg.payload {
+                if frame.frame_type == ZellijFrameType::Data as i32 {
+                    break frame;
+                }
+            }
+        };
+        assert_eq!(req_data_frame.seq, 0);
+        let req_pt = open_zellij_tunnel_frame(
+            &c2r_key,
+            &open_frame.tunnel_id,
+            ZellijFrameType::Data as i32,
+            ZELLIJ_DIR_C2R,
+            0,
+            &req_data_frame.payload,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&req_pt).contains("GET /dev-session HTTP/1.1"));
+
+        let resp_ct = seal_zellij_tunnel_frame(
+            &r2c_key,
+            &open_frame.tunnel_id,
+            ZellijFrameType::Data as i32,
+            ZELLIJ_DIR_R2C,
+            0,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\nZELLIJ_WEB_OK!",
+        );
+        hub_for_reply
+            .handle_incoming_frame(ZellijTunnelFrame {
+                tunnel_id: open_frame.tunnel_id.clone(),
+                relay_node_id: "sunduk.infra.local".to_string(),
+                client_node_id: "workstation-1".to_string(),
+                frame_type: ZellijFrameType::Data as i32,
+                payload: resp_ct,
+                error_message: String::new(),
+                sender_grant: None,
+                sender_signature: Vec::new(),
+                seq: 0,
+            })
+            .await;
+        let close_ct = seal_zellij_tunnel_frame(
+            &r2c_key,
+            &open_frame.tunnel_id,
+            ZellijFrameType::Close as i32,
+            ZELLIJ_DIR_R2C,
+            1,
+            b"",
+        );
+        hub_for_reply
+            .handle_incoming_frame(ZellijTunnelFrame {
+                tunnel_id: open_frame.tunnel_id,
+                relay_node_id: "sunduk.infra.local".to_string(),
+                client_node_id: "workstation-1".to_string(),
+                frame_type: ZellijFrameType::Close as i32,
+                payload: close_ct,
+                error_message: String::new(),
+                sender_grant: None,
+                sender_signature: Vec::new(),
+                seq: 1,
+            })
+            .await;
     });
 
     let mut s3 = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
     s3.write_all(
         format!(
-            "GET /dev-session HTTP/1.1\r\nHost: sunduk.localhost:{}\r\nConnection: close\r\n\r\n",
+            "GET /dev-session HTTP/1.1\r\nHost: sunduk.localhost:{}\r\n{cookie_hdr}Connection: close\r\n\r\n",
             proxy_addr.port()
         )
         .as_bytes(),
@@ -814,7 +1034,7 @@ async fn test_zellij_local_proxy_dashboard_redirect_and_tunnel() {
     let mut s4 = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
     s4.write_all(
         format!(
-            "GET /__sshcast/SymbolsNerdFontMono-Regular.ttf HTTP/1.1\r\nHost: sunduk.localhost:{}\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+            "GET /__sshcast/SymbolsNerdFontMono-Regular.ttf HTTP/1.1\r\nHost: sunduk.localhost:{}\r\n{cookie_hdr}Accept-Encoding: gzip\r\nConnection: close\r\n\r\n",
             proxy_addr.port()
         )
         .as_bytes(),
@@ -854,6 +1074,7 @@ async fn test_builtin_ssh_agent_keys_without_os_agent() {
         .as_secs();
     let now_ms = now_sec * 1000;
 
+    let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
     let mut relay_grant = NodeGrant {
         user_id: String::new(),
         user_pubkey: Vec::new(),
@@ -864,6 +1085,7 @@ async fn test_builtin_ssh_agent_keys_without_os_agent() {
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: None,
+        user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut relay_grant, &user_sk);
 
@@ -877,13 +1099,14 @@ async fn test_builtin_ssh_agent_keys_without_os_agent() {
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: None,
+        user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut client_grant, &user_sk);
 
     let challenge_data = b"builtin-agent-ssh-auth-challenge".to_vec();
-    let mut sign_req = SignRequest {
-        request_id: "req-builtin-1".to_string(),
-        timestamp_unix_ms: now_ms,
+    let key_tag = derive_key_routing_tag(&e2ee.identities_key, builtin_key.key_blob()).to_vec();
+    let reply_kp = HybridKemKeypair::generate();
+    let req_payload = SignRequestPayload {
         key_blob: builtin_key.key_blob().to_vec(),
         data: challenge_data.clone(),
         flags: 0,
@@ -903,9 +1126,34 @@ async fn test_builtin_ssh_agent_keys_without_os_agent() {
             pubkey_algorithm: "ssh-ed25519".to_string(),
             session_id: vec![0x01, 0x02, 0x03, 0x04],
         }),
+        relay_reply_kem_pubkey: reply_kp.public_key_bytes(),
+    };
+    let req_aad = sign_request_aad(
+        "req-builtin-1",
+        now_ms,
+        "relay-restrictive.local",
+        &relay_grant.user_pubkey,
+        &key_tag,
+    );
+    let req_env = seal_hybrid_envelope(
+        e2ee.user_enc_keypair.public_key_slice(),
+        &req_aad,
+        &req_payload.encode_to_vec(),
+    )
+    .unwrap();
+    let mut sign_req = SignRequest {
+        request_id: "req-builtin-1".to_string(),
+        timestamp_unix_ms: now_ms,
+        key_blob: Vec::new(),
+        data: Vec::new(),
+        flags: 0,
+        process_context: None,
+        ssh_auth_context: None,
         relay_grant: Some(relay_grant),
         relay_signature: Vec::new(),
         auth: None,
+        key_tag: key_tag.clone(),
+        encrypted_payload: Some(req_env),
     };
     sign_sign_request(&mut sign_req, &relay_sk).unwrap();
 
@@ -933,13 +1181,19 @@ async fn test_builtin_ssh_agent_keys_without_os_agent() {
     let cfg = ClientConfig {
         servers: vec![format!("http://{}", addr)],
         node_signing_key: client_sk,
-        grant: client_grant,
+        grant: client_grant.clone(),
+        user_enc_seed: Some(e2ee.user_enc_seed.clone()),
+        user_enc_keypair: Some(e2ee.user_enc_keypair.clone()),
+        identities_key: Some(e2ee.identities_key.clone()),
         local_agent_socket: Some("/nonexistent/ssh-agent.sock".to_string()),
         heartbeat_interval_secs: 25,
         force_active: true,
+        report_presence: true,
+        enable_pairing_poll: false,
         key_filter: KeyFilterConfig::default(),
         zellij_listen_port: 0,
         stun_servers: Vec::new(),
+        dns_servers: Vec::new(),
         ssh_key_files: vec![key_file_path.to_string_lossy().to_string()],
         ssh_keys_inline: Vec::new(),
         disable_os_agent: true,
@@ -962,10 +1216,20 @@ async fn test_builtin_ssh_agent_keys_without_os_agent() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(status.keys.len(), 1);
-    assert_eq!(status.keys[0].comment, "builtin@browser-ready");
+    assert!(status.keys.is_empty());
+    assert_eq!(status.key_tags, vec![key_tag]);
+    let status_aad = identities_aad(&client_grant.user_pubkey, "standalone-client");
+    let status_pt = open_symmetric_envelope(
+        &e2ee.identities_key,
+        status.encrypted_keys.as_ref().unwrap(),
+        &status_aad,
+    )
+    .unwrap();
+    let decoded_keys = PublicKeyListPayload::decode(status_pt.as_slice()).unwrap();
+    assert_eq!(decoded_keys.keys.len(), 1);
+    assert_eq!(decoded_keys.keys[0].comment, "builtin@browser-ready");
     assert_eq!(
-        status.keys[0].fingerprint_sha256,
+        decoded_keys.keys[0].fingerprint_sha256,
         builtin_key.fingerprint_sha256()
     );
 
@@ -980,12 +1244,25 @@ async fn test_builtin_ssh_agent_keys_without_os_agent() {
         .unwrap()
         .unwrap();
     assert_eq!(resp.request_id, "req-builtin-1");
-    assert!(resp.approved);
-    assert_eq!(resp.handled_by_node_id, "standalone-client");
+    verify_sign_response(&resp, now_sec).unwrap();
+    assert!(!resp.approved);
+    assert!(resp.signature_blob.is_empty());
+    let resp_aad = sign_response_aad(
+        "req-builtin-1",
+        "relay-restrictive.local",
+        "standalone-client",
+        &client_grant.user_pubkey,
+    );
+    let resp_pt = reply_kp
+        .open_hybrid_envelope(resp.encrypted_payload.as_ref().unwrap(), &resp_aad)
+        .unwrap();
+    let resp_payload = SignResponsePayload::decode(resp_pt.as_slice()).unwrap();
+    assert!(resp_payload.approved);
+    assert_eq!(resp_payload.handled_by_node_id, "standalone-client");
 
     // Cryptographically verify the returned RFC 4253 signature blob against the challenge!
     builtin_key
-        .verify_ssh_signature_blob(&challenge_data, &resp.signature_blob)
+        .verify_ssh_signature_blob(&challenge_data, &resp_payload.signature_blob)
         .unwrap();
 
     // Also test the Tray UI key-management helpers (add from file, paste PEM, list held keys, remove, toggle OS agent)
@@ -2698,4 +2975,207 @@ async fn test_workstation_manager_pairing_listener_skips_without_root_key_and_di
         .unwrap();
 
     srv_handle.abort();
+}
+
+#[test]
+fn test_stun_servers_empty_stays_empty() {
+    use sshcast_client::config::ClientConfigFile;
+
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x45; 48]);
+    let bundle = mint_enrollment_bundle(
+        &user_sk,
+        "stun-test",
+        NodeRole::Client,
+        vec!["https://coord.example.com".to_string()],
+        0,
+    )
+    .unwrap();
+
+    // Omitted stun_servers defaults to public STUN servers.
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("client.toml");
+    let cfg_file_default = ClientConfigFile::from_bundle(&bundle);
+    assert!(cfg_file_default.stun_servers.is_none());
+    cfg_file_default.save(Some(&cfg_path)).unwrap();
+    let loaded_default = ClientConfig::load(Some(&cfg_path)).unwrap();
+    assert!(!loaded_default.stun_servers.is_empty());
+
+    // Explicit stun_servers = [] must stay empty (disabled) across save/load and TOML parsing.
+    let mut cfg_file_empty = ClientConfigFile::from_bundle(&bundle);
+    cfg_file_empty.stun_servers = Some(Vec::new());
+    cfg_file_empty.save(Some(&cfg_path)).unwrap();
+
+    let raw_toml = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw_toml.contains("stun_servers = []"));
+    let from_str = ClientConfig::from_toml_str(&raw_toml).unwrap();
+    assert!(from_str.stun_servers.is_empty());
+
+    let loaded_empty = ClientConfig::load(Some(&cfg_path)).unwrap();
+    assert!(loaded_empty.stun_servers.is_empty());
+}
+
+#[test]
+fn test_wipe_local_config_files_removes_config_and_user_key() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("sshcast");
+    let cfg_path = cfg_dir.join("client.toml");
+    let key_path = cfg_dir.join("user_key.toml");
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x46; 48]);
+    let bundle = mint_enrollment_bundle(
+        &user_sk,
+        "wipe-node",
+        NodeRole::Client,
+        vec!["https://coord.example.com".to_string()],
+        0,
+    )
+    .unwrap();
+    write_client_config_and_optional_root_key(
+        &bundle,
+        Some(&user_sk),
+        Some(&cfg_path),
+        Some(&key_path),
+        false,
+    )
+    .unwrap();
+    assert!(cfg_path.exists());
+    assert!(key_path.exists());
+
+    let removed = wipe_local_config_files(Some(&cfg_path), Some(&key_path)).unwrap();
+    assert_eq!(removed.len(), 2);
+    assert!(removed.contains(&cfg_path));
+    assert!(removed.contains(&key_path));
+    assert!(!cfg_path.exists());
+    assert!(!key_path.exists());
+    assert!(!cfg_dir.exists());
+
+    // Calling wipe again when files do not exist is a clean no-op.
+    let removed_again = wipe_local_config_files(Some(&cfg_path), None).unwrap();
+    assert!(removed_again.is_empty());
+}
+
+#[tokio::test]
+async fn test_zellij_loopback_proxy_security() {
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x65; 48]);
+    let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x66; 48]);
+    let e2ee = derive_user_e2ee_keys(&user_sk.seed_bytes());
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let mut client_grant = NodeGrant {
+        user_id: String::new(),
+        user_pubkey: Vec::new(),
+        node_id: "sec-workstation".to_string(),
+        role: NodeRole::Client as i32,
+        node_pubkey: client_sk.public_key_bytes(),
+        issued_at_unix_sec: now_sec - 60,
+        expires_at_unix_sec: 0,
+        user_signature: Vec::new(),
+        user_cert: None,
+        user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
+    };
+    sign_node_grant(&mut client_grant, &user_sk);
+
+    let cfg = ClientConfig {
+        servers: vec!["http://127.0.0.1:1".to_string()],
+        node_signing_key: client_sk,
+        grant: client_grant,
+        user_enc_seed: Some(e2ee.user_enc_seed),
+        user_enc_keypair: Some(e2ee.user_enc_keypair),
+        identities_key: Some(e2ee.identities_key),
+        local_agent_socket: None,
+        heartbeat_interval_secs: 25,
+        force_active: true,
+        report_presence: true,
+        enable_pairing_poll: false,
+        key_filter: KeyFilterConfig::default(),
+        zellij_listen_port: 0,
+        stun_servers: Vec::new(),
+        dns_servers: Vec::new(),
+        ssh_key_files: Vec::new(),
+        ssh_keys_inline: Vec::new(),
+        disable_os_agent: false,
+        operator_url: None,
+        config_path: None,
+    };
+
+    let hub = Arc::new(ZellijProxyHub::new(cfg));
+    let auth_tok = hub.proxy_auth_token().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = serve_zellij_proxy_with_listener(listener, hub, shutdown_rx).await;
+    });
+
+    let send_raw = |req: String| async move {
+        let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    };
+
+    // 1. Missing token/cookie -> 403
+    let r_unauth = send_raw(format!(
+        "GET / HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+        proxy_addr.port()
+    ))
+    .await;
+    assert!(r_unauth.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 2. Wrong ?token= -> 403
+    let r_bad_tok = send_raw(format!(
+        "GET /?token=wrong HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+        proxy_addr.port()
+    ))
+    .await;
+    assert!(r_bad_tok.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 3. Valid ?token= -> 302 redirect stripping token + HttpOnly; SameSite=Strict cookie
+    let r_tok = send_raw(format!(
+        "GET /?token={auth_tok}&refresh=1 HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+        proxy_addr.port()
+    ))
+    .await;
+    assert!(r_tok.starts_with("HTTP/1.1 302 Found"));
+    assert!(r_tok.contains("Location: /?refresh=1\r\n"));
+    assert!(r_tok.contains(&format!(
+        "Set-Cookie: sshcast_zellij_auth={auth_tok}; HttpOnly; SameSite=Strict; Path=/"
+    )));
+
+    // 4. DNS rebinding Host: evil.example:1234 -> 403 (even with valid cookie)
+    let r_bad_host = send_raw(format!(
+        "GET / HTTP/1.1\r\nHost: evil.example:1234\r\nCookie: sshcast_zellij_auth={auth_tok}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(r_bad_host.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 5. Cross-origin Origin header -> 403 (even with valid Host & cookie)
+    let r_bad_origin = send_raw(format!(
+        "GET / HTTP/1.1\r\nHost: localhost:{}\r\nOrigin: https://evil.example\r\nCookie: sshcast_zellij_auth={auth_tok}\r\nConnection: close\r\n\r\n",
+        proxy_addr.port()
+    ))
+    .await;
+    assert!(r_bad_origin.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 6. Wrong-port loopback Origin -> 403
+    let r_bad_port_origin = send_raw(format!(
+        "GET / HTTP/1.1\r\nHost: localhost:{}\r\nOrigin: http://localhost:9999\r\nCookie: sshcast_zellij_auth={auth_tok}\r\nConnection: close\r\n\r\n",
+        proxy_addr.port()
+    ))
+    .await;
+    assert!(r_bad_port_origin.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 7. Valid loopback Origin + valid Cookie -> 200 OK
+    let r_ok = send_raw(format!(
+        "GET / HTTP/1.1\r\nHost: localhost:{}\r\nOrigin: http://localhost:{}\r\nCookie: sshcast_zellij_auth={auth_tok}\r\nConnection: close\r\n\r\n",
+        proxy_addr.port(),
+        proxy_addr.port()
+    ))
+    .await;
+    assert!(r_ok.starts_with("HTTP/1.1 200 OK"));
+
+    let _ = shutdown_tx.send(true);
 }

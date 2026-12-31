@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, USER_AGENT};
 use http::{Method, Request};
@@ -765,7 +765,14 @@ pub async fn complete_paired_enrollment(
         Some(&started.key_path),
         true,
     )?;
-    let bundle = EnrollmentBundle::new(servers, verified.node_signing_key, grant);
+    let e2ee = sshcast_proto::e2ee::derive_user_e2ee_keys(&verified.user_signing_key.seed_bytes());
+    let bundle = EnrollmentBundle::new_with_e2ee(
+        servers,
+        verified.node_signing_key,
+        grant,
+        Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key)),
+        Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed)),
+    );
     let mut cfg_file = crate::config::ClientConfigFile::from_bundle(&bundle);
     cfg_file.operator_url = Some(op_url.clone());
     cfg_file.save(Some(&started.config_path))?;
@@ -1255,6 +1262,40 @@ pub async fn delete_recovery_vault_http(
         &payload,
         HTTP_TIMEOUT,
         "recovery vault deletion",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Permanently deletes the enrolled account from `POST <operator_url>/api/v1/account/delete`.
+/// Requires both `NODE_ROLE_CLIENT` `NodeAuth` and a fresh User Root key signature.
+pub async fn delete_account_http(
+    operator_url: &str,
+    grant: &NodeGrant,
+    node_signing_key: &IdentitySigningKey,
+    user_signing_key: &IdentitySigningKey,
+) -> Result<()> {
+    let ts_ms = now_unix_ms();
+    let mut nonce = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+    let user_pk = user_signing_key.public_key_bytes();
+    let transcript =
+        sshcast_proto::crypto::canonical_delete_account_bytes(&user_pk, ts_ms, &nonce);
+    let user_sig = user_signing_key.sign(&transcript);
+
+    let payload = json!({
+        "node_auth_proto_b64": build_node_auth_b64(grant, node_signing_key)?,
+        "timestamp_unix_ms": ts_ms,
+        "nonce_b64": STANDARD.encode(nonce),
+        "user_signature_b64": STANDARD.encode(user_sig),
+    });
+    let _: EmptyOperatorBody = post_operator_json_with_timeout(
+        operator_url,
+        "/api/v1/account/delete",
+        None,
+        &payload,
+        HTTP_TIMEOUT,
+        "account deletion",
     )
     .await?;
     Ok(())

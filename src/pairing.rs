@@ -468,6 +468,7 @@ pub fn create_encrypted_pairing_handoff_with_entropy(
         .map_err(|e| anyhow!("invalid requester_node_pubkey: {e}"))?;
 
     let user_pubkey = user_sk.public_key_bytes();
+    let user_e2ee = sshcast_proto::e2ee::derive_user_e2ee_keys(&user_sk.seed_bytes());
     let verified_cert = user_cert.filter(|c| c.user_pubkey.as_slice() == user_pubkey.as_slice());
 
     let mut grant = NodeGrant {
@@ -480,6 +481,7 @@ pub fn create_encrypted_pairing_handoff_with_entropy(
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: verified_cert,
+        user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut grant, user_sk);
 

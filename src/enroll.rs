@@ -10,14 +10,15 @@ use sshcast_proto::crypto::{
     derive_user_id, format_user_pubkey_token, sign_node_grant, verify_node_grant, verify_user_cert,
     IdentitySigningKey,
 };
+use sshcast_proto::e2ee::derive_user_e2ee_keys;
 use sshcast_proto::v1::{NodeGrant, NodeRole, UserCert};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 use crate::config::{
-    atomic_write_private_file, default_client_config_path, default_user_key_path, ClientConfig,
-    ClientConfigFile, UserKeyFile,
+    default_client_config_path, default_user_key_path, ClientConfig, ClientConfigFile,
+    UserKeyFile,
 };
 
 pub const USER_KEY_TOKEN_PREFIX: &str = "scu1_";
@@ -81,8 +82,7 @@ pub fn save_user_signing_key(
         user_cert_token: existing_cert_token,
     };
 
-    let toml_str = toml::to_string_pretty(&file).context("failed to serialize user_key.toml")?;
-    atomic_write_private_file(&path, &toml_str)?;
+    file.save(Some(&path))?;
 
     Ok(KeygenOutcome {
         key_path: path,
@@ -171,22 +171,15 @@ pub fn import_user_root_key(
 }
 
 pub fn load_user_signing_key(key_path: Option<&Path>) -> Result<IdentitySigningKey> {
-    let path = match key_path {
-        Some(p) => p.to_path_buf(),
-        None => default_user_key_path()?,
-    };
-    let raw = std::fs::read_to_string(&path).with_context(|| {
+    let (path, file) = UserKeyFile::load(key_path).with_context(|| {
         format!(
-            "failed to read user root key at {} (run `sshcast-client keygen` first)",
-            path.display()
+            "failed to read user root key (run `sshcast-client keygen` first)"
         )
     })?;
-    let file: UserKeyFile =
-        toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
     let seed_vec = Zeroizing::new(
         URL_SAFE_NO_PAD
             .decode(file.user_privkey_seed_b64.trim())
-            .context("invalid base64 in user_privkey_seed_b64")?,
+            .with_context(|| format!("invalid base64 in user_privkey_seed_b64 in {}", path.display()))?,
     );
     IdentitySigningKey::from_seed_bytes(&seed_vec).map_err(|_| {
         anyhow::anyhow!(
@@ -243,9 +236,7 @@ pub fn import_user_cert(
             );
         }
         key_file.user_cert_token = Some(canonical_token);
-        let toml_str =
-            toml::to_string_pretty(&key_file).context("failed to serialize user_key.toml")?;
-        atomic_write_private_file(&kp, &toml_str)?;
+        key_file.save(Some(&kp))?;
         updated_key_path = Some(kp);
     }
 
@@ -338,6 +329,7 @@ pub fn mint_enrollment_bundle_with_cert(
     };
 
     let pub_bytes = user_signing_key.public_key_bytes();
+    let e2ee = derive_user_e2ee_keys(&user_signing_key.seed_bytes());
     let verified_cert = user_cert.filter(|c| c.user_pubkey.as_slice() == pub_bytes.as_slice());
 
     let mut grant = NodeGrant {
@@ -350,10 +342,24 @@ pub fn mint_enrollment_bundle_with_cert(
         expires_at_unix_sec,
         user_signature: Vec::new(),
         user_cert: verified_cert,
+        user_enc_pubkey: e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut grant, user_signing_key);
 
-    Ok(EnrollmentBundle::new(servers, node_signing_key, grant))
+    let identities_key_b64 = Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key));
+    let user_enc_seed_b64 = if role == NodeRole::Client {
+        Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed))
+    } else {
+        None
+    };
+
+    Ok(EnrollmentBundle::new_with_e2ee(
+        servers,
+        node_signing_key,
+        grant,
+        identities_key_b64,
+        user_enc_seed_b64,
+    ))
 }
 
 /// Writes `client.toml` from a client `EnrollmentBundle` (used by `grant-client` or `init --bundle`).
@@ -389,8 +395,7 @@ pub fn write_client_config_from_bundle(
     }
 
     let cfg_file = ClientConfigFile::from_bundle(bundle);
-    let toml_str = toml::to_string_pretty(&cfg_file).context("failed to serialize client.toml")?;
-    atomic_write_private_file(&path, &toml_str)?;
+    cfg_file.save(Some(&path))?;
 
     Ok(path)
 }

@@ -114,6 +114,7 @@ fn main() -> Result<()> {
                         });
 
                     if let Some((local_agent, cfg)) = maybe_ctx_and_cfg {
+                        let zport = cfg.zellij_listen_port;
                         local_agent.sync_from_client_config(&cfg);
                         let manager = WorkstationManager::with_shared_state(
                             cfg,
@@ -123,6 +124,19 @@ fn main() -> Result<()> {
                             Arc::clone(&force_active_bg),
                             Arc::clone(&connected_bg),
                         );
+                        let dash_url = manager.zellij_hub().dashboard_url(zport);
+                        #[cfg(target_os = "windows")]
+                        if let Some(ctx) = sshcast_client::win_native::get_tray_context() {
+                            if let Ok(mut g) = ctx.zellij_dashboard_url.lock() {
+                                *g = Some(dash_url);
+                            }
+                        }
+                        #[cfg(target_os = "macos")]
+                        if let Some(ctx) = sshcast_client::mac_native::get_tray_context() {
+                            if let Ok(mut g) = ctx.zellij_dashboard_url.lock() {
+                                *g = Some(dash_url);
+                            }
+                        }
 
                         let (mgr_stop_tx, mgr_stop_rx) = watch::channel(false);
                         let mut mgr_task = tokio::spawn(async move { manager.run(mgr_stop_rx).await });
@@ -141,6 +155,18 @@ fn main() -> Result<()> {
                             _ = &mut mgr_task => {}
                         }
                     } else {
+                        #[cfg(target_os = "windows")]
+                        if let Some(ctx) = sshcast_client::win_native::get_tray_context() {
+                            if let Ok(mut g) = ctx.zellij_dashboard_url.lock() {
+                                *g = None;
+                            }
+                        }
+                        #[cfg(target_os = "macos")]
+                        if let Some(ctx) = sshcast_client::mac_native::get_tray_context() {
+                            if let Ok(mut g) = ctx.zellij_dashboard_url.lock() {
+                                *g = None;
+                            }
+                        }
                         tokio::select! {
                             _ = shutdown_rx_bg.changed() => {
                                 break;

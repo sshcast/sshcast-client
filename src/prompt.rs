@@ -51,7 +51,16 @@ impl PromptDetails {
             target_user
         };
         let primary_tool = extract_primary_tool_binary(req);
-        let primary_command = extract_primary_command(req);
+        let raw_primary_command = extract_primary_command(req);
+        let primary_command = if let Some(pc) = &req.process_context {
+            if pc.cmdline.is_empty() && !pc.comm.is_empty() {
+                format!("{} [cmdline redacted by relay policy]", pc.comm)
+            } else {
+                raw_primary_command
+            }
+        } else {
+            raw_primary_command
+        };
 
         let (ancestry_chain, cwd) = if let Some(pc) = &req.process_context {
             let mut chain_parts = Vec::new();
@@ -59,7 +68,17 @@ impl PromptDetails {
                 chain_parts.push(format!("{} ({})", anc.comm, anc.pid));
             }
             chain_parts.push(format!("{} ({})", pc.comm, pc.pid));
-            (chain_parts.join(" -> "), pc.cwd.clone())
+            let chain = if pc.ancestors.is_empty() {
+                format!("{} [ancestors redacted or unavailable]", chain_parts.join(" -> "))
+            } else {
+                chain_parts.join(" -> ")
+            };
+            let cwd = if pc.cwd.is_empty() {
+                "[redacted by relay policy]".to_string()
+            } else {
+                pc.cwd.clone()
+            };
+            (chain, cwd)
         } else {
             ("<unknown>".to_string(), String::new())
         };
