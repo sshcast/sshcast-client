@@ -4,8 +4,10 @@ use base64::Engine;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use sshcast_proto::bundle::EnrollmentBundle;
-use sshcast_proto::crypto::IdentitySigningKey;
-use sshcast_proto::e2ee::{derive_user_e2ee_keys, HybridKemKeypair, SYMMETRIC_KEY_LEN};
+use sshcast_proto::crypto::{sign_node_grant, IdentitySigningKey};
+use sshcast_proto::e2ee::{
+    derive_user_e2ee_keys, validate_hybrid_kem_pubkey, HybridKemKeypair, SYMMETRIC_KEY_LEN,
+};
 use sshcast_proto::v1::NodeGrant;
 use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, Zeroizing};
@@ -781,14 +783,22 @@ impl ClientConfigFile {
 
 impl ClientConfig {
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        let (cfg_path, file) = ClientConfigFile::load(path)?;
-        let mut cfg = Self::from_config_file(file)?;
-        // If E2EE keys are not explicitly stored in client.toml, try deriving from sibling/default user_key.toml.
-        if cfg.user_enc_keypair.is_none() || cfg.identities_key.is_none() {
+        let (cfg_path, mut file) = ClientConfigFile::load(path)?;
+        let mut cfg = Self::from_config_file(file.clone())?;
+        let grant_missing_enc = validate_hybrid_kem_pubkey(&cfg.grant.user_enc_pubkey).is_err();
+        // If E2EE keys or grant.user_enc_pubkey are missing (e.g. upgraded from < v0.3.0),
+        // derive them from sibling/default user_key.toml, re-sign the NodeGrant in-place, and persist.
+        if cfg.user_enc_keypair.is_none() || cfg.identities_key.is_none() || grant_missing_enc {
             let sibling_uk = cfg_path.parent().map(|p| p.join("user_key.toml"));
             let uk_loaded = sibling_uk
                 .as_deref()
-                .and_then(|p| if p.exists() { UserKeyFile::load(Some(p)).ok() } else { None })
+                .and_then(|p| {
+                    if p.exists() {
+                        UserKeyFile::load(Some(p)).ok()
+                    } else {
+                        None
+                    }
+                })
                 .or_else(|| UserKeyFile::load(None).ok());
             if let Some((_, uk)) = uk_loaded {
                 if let Ok(seed_vec) = URL_SAFE_NO_PAD.decode(uk.user_privkey_seed_b64.trim()) {
@@ -796,12 +806,42 @@ impl ClientConfig {
                     if let Ok(sk) = IdentitySigningKey::from_seed_bytes(&seed_z) {
                         if sk.public_key_bytes() == cfg.grant.user_pubkey {
                             let e2ee = derive_user_e2ee_keys(&seed_z);
+                            let enc_pub = e2ee.user_enc_keypair.public_key_bytes();
+                            let mut upgraded = false;
                             if cfg.user_enc_keypair.is_none() {
+                                file.user_enc_seed_b64 =
+                                    Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed));
                                 cfg.user_enc_seed = Some(e2ee.user_enc_seed.clone());
                                 cfg.user_enc_keypair = Some(e2ee.user_enc_keypair);
+                                upgraded = true;
                             }
                             if cfg.identities_key.is_none() {
+                                file.identities_key_b64 =
+                                    Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key));
                                 cfg.identities_key = Some(e2ee.identities_key);
+                                upgraded = true;
+                            }
+                            if grant_missing_enc {
+                                cfg.grant.user_enc_pubkey = enc_pub;
+                                sign_node_grant(&mut cfg.grant, &sk);
+                                let mut grant_bytes = Vec::new();
+                                cfg.grant
+                                    .encode(&mut grant_bytes)
+                                    .expect("prost encode cannot fail on Vec");
+                                file.grant_proto_b64 = URL_SAFE_NO_PAD.encode(grant_bytes);
+                                upgraded = true;
+                            }
+                            if upgraded {
+                                match file.save(Some(&cfg_path)) {
+                                    Ok(saved_path) => tracing::info!(
+                                        "Upgraded client config {} to v0.3.0 E2EE grant",
+                                        saved_path.display()
+                                    ),
+                                    Err(e) => tracing::warn!(
+                                        "Failed to persist upgraded v0.3.0 E2EE client config {}: {e:#}",
+                                        cfg_path.display()
+                                    ),
+                                }
                             }
                         }
                     }

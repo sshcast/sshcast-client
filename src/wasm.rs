@@ -24,7 +24,8 @@ use sshcast_proto::crypto::{
 use sshcast_proto::e2ee::{
     derive_key_routing_tag, derive_user_e2ee_keys, identities_aad,
     seal_hybrid_envelope_with_entropy, seal_symmetric_envelope_with_nonce, sign_request_aad,
-    sign_response_aad, zellij_status_aad, HybridKemKeypair, AEAD_NONCE_LEN, SYMMETRIC_KEY_LEN,
+    sign_response_aad, validate_hybrid_kem_pubkey, zellij_status_aad, HybridKemKeypair,
+    AEAD_NONCE_LEN, SYMMETRIC_KEY_LEN,
 };
 use sshcast_proto::ssh::{parse_public_key_blob, parse_ssh_auth_context, LoadedSshKey};
 use sshcast_proto::v1::{
@@ -98,6 +99,33 @@ pub struct WasmWorkstationEngine {
 impl WasmWorkstationEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn maybe_upgrade_bundle_v3(&mut self) -> bool {
+        let (Some(bundle), Some(sk)) = (self.bundle.as_mut(), self.user_signing_key.as_ref()) else {
+            return false;
+        };
+        if bundle.grant.user_pubkey.as_slice() != sk.public_key_bytes().as_slice() {
+            return false;
+        }
+        let grant_missing_enc = validate_hybrid_kem_pubkey(&bundle.grant.user_enc_pubkey).is_err();
+        let need_enc_seed = bundle.user_enc_seed_b64.is_none();
+        let need_id_key = bundle.identities_key_b64.is_none();
+        if !grant_missing_enc && !need_enc_seed && !need_id_key {
+            return false;
+        }
+        let e2ee = derive_user_e2ee_keys(&sk.seed_bytes());
+        if grant_missing_enc {
+            bundle.grant.user_enc_pubkey = e2ee.user_enc_keypair.public_key_bytes();
+            sign_node_grant(&mut bundle.grant, sk);
+        }
+        if need_enc_seed {
+            bundle.user_enc_seed_b64 = Some(URL_SAFE_NO_PAD.encode(&*e2ee.user_enc_seed));
+        }
+        if need_id_key {
+            bundle.identities_key_b64 = Some(URL_SAFE_NO_PAD.encode(&*e2ee.identities_key));
+        }
+        true
     }
 
     fn deterministic_entropy(&mut self, domain: &[u8], out: &mut [u8]) {
@@ -470,11 +498,6 @@ impl WasmWorkstationEngine {
                     .map(|sk| sk.public_key_bytes().as_slice() == bundle.grant.user_pubkey.as_slice())
                     .unwrap_or(false);
                 let has_user_root_key = rk_opt.is_some() || same_existing_rk;
-                let resp = Self::build_bundle_summary_json(
-                    &bundle,
-                    user_cert_expired,
-                    has_user_root_key,
-                );
                 if op == "set_bundle" {
                     if let Some(sk) = rk_opt {
                         self.user_signing_key = Some(sk);
@@ -482,8 +505,15 @@ impl WasmWorkstationEngine {
                         self.user_signing_key = None;
                     }
                     self.bundle = Some(bundle);
+                    let _ = self.maybe_upgrade_bundle_v3();
+                    let upgraded_bundle = self.bundle.as_ref().expect("just set");
+                    return Self::build_bundle_summary_json(
+                        upgraded_bundle,
+                        user_cert_expired,
+                        has_user_root_key,
+                    );
                 }
-                resp
+                Self::build_bundle_summary_json(&bundle, user_cert_expired, has_user_root_key)
             }
             "get_identity_status" => {
                 let has_user_root_key = self.user_signing_key.is_some();
@@ -555,11 +585,13 @@ impl WasmWorkstationEngine {
                     }
                 }
                 self.user_signing_key = Some(sk);
+                let bundle_upgraded = self.maybe_upgrade_bundle_v3();
                 json!({
                     "ok": true,
                     "user_id": user_id,
                     "user_pubkey_token": Self::user_pubkey_token_bytes(&pk),
                     "has_user_root_key": true,
+                    "bundle_upgraded": bundle_upgraded,
                 })
             }
             "export_user_root_key" => {
@@ -701,6 +733,7 @@ impl WasmWorkstationEngine {
 
                 self.bundle = parsed_bundle;
                 self.user_signing_key = final_rk;
+                let bundle_upgraded = self.maybe_upgrade_bundle_v3();
                 self.keys = imported_keys;
                 self.pending_enrollment = None;
                 self.pending_requests.clear();
@@ -717,6 +750,7 @@ impl WasmWorkstationEngine {
                     "bundle": bundle_summary,
                     "has_bundle": has_bundle,
                     "has_user_root_key": has_user_root_key,
+                    "bundle_upgraded": bundle_upgraded,
                     "keys": self.key_summaries(),
                     "key_errors": key_errors,
                 })
@@ -1777,6 +1811,12 @@ impl WasmWorkstationEngine {
                         "error": "No enrollment bundle configured in WASM engine"
                     });
                 };
+                if validate_hybrid_kem_pubkey(&bundle.grant.user_enc_pubkey).is_err() {
+                    return json!({
+                        "ok": false,
+                        "error": "Loaded bundle has a pre-v0.3.0 NodeGrant without v3 E2EE key; import your root key (scu2_) to auto-upgrade or load a v0.3.0+ bundle"
+                    });
+                }
                 let now_unix_ms = req
                     .get("now_unix_ms")
                     .and_then(Value::as_u64)
@@ -3937,5 +3977,72 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
         assert_eq!(decoded.keys.len(), 1);
         assert_eq!(decoded.keys[0].key_blob, ssh_key.key_blob());
         assert_eq!(decoded.keys[0].comment, "stealth@browser");
+    }
+
+    #[test]
+    fn test_wasm_import_workstation_state_auto_upgrades_pre_v3_grant() {
+        let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x91; 48]);
+        let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x92; 48]);
+        let now_sec = 1_750_000_000u64;
+        let now_ms = now_sec * 1000;
+
+        let mut pre_v3_grant = NodeGrant {
+            user_id: derive_user_id(&user_sk.public_key_bytes()),
+            user_pubkey: user_sk.public_key_bytes(),
+            node_id: "pre-v3-browser".to_string(),
+            role: NodeRole::Client as i32,
+            node_pubkey: client_sk.public_key_bytes(),
+            issued_at_unix_sec: now_sec - 60,
+            expires_at_unix_sec: 0,
+            user_signature: Vec::new(),
+            user_cert: None,
+            user_enc_pubkey: Vec::new(),
+        };
+        sign_node_grant(&mut pre_v3_grant, &user_sk);
+        let pre_v3_bundle = EnrollmentBundle::new(
+            vec!["https://coord.example.com".to_string()],
+            client_sk,
+            pre_v3_grant,
+        );
+        let rk_token = WasmWorkstationEngine::format_user_root_key_token(&user_sk);
+
+        let mut engine = WasmWorkstationEngine::new();
+        let imp = engine.call_value(json!({
+            "op": "import_workstation_state",
+            "now_unix_sec": now_sec,
+            "state": {
+                "schema_version": 1,
+                "bundle_str": pre_v3_bundle.encode().unwrap(),
+                "user_root_key_token": rk_token,
+                "ssh_keys_pem": [],
+            }
+        }));
+        assert_eq!(imp["ok"], Value::Bool(true));
+        assert_eq!(imp["bundle_upgraded"], Value::Bool(true));
+        assert_eq!(imp["has_bundle"], Value::Bool(true));
+        assert_eq!(imp["has_user_root_key"], Value::Bool(true));
+
+        let hs = engine.call_value(json!({
+            "op": "build_auth_handshake_frame",
+            "now_unix_ms": now_ms,
+        }));
+        assert_eq!(hs["ok"], Value::Bool(true));
+        let hs_raw = STANDARD.decode(hs["frame_b64"].as_str().unwrap()).unwrap();
+        let hs_msg = ClientStreamMessage::decode(hs_raw.as_slice()).unwrap();
+        let Some(client_stream_message::Payload::AuthHandshake(auth)) = hs_msg.payload else {
+            panic!("expected AuthHandshake");
+        };
+        let upgraded_grant = auth.grant.expect("grant must exist");
+        assert_eq!(upgraded_grant.user_enc_pubkey.len(), 1282);
+        verify_node_grant(&upgraded_grant, now_sec).unwrap();
+
+        let status = engine.call_value(json!({
+            "op": "build_status_frame",
+            "last_input_epoch_ms": now_ms,
+            "now_unix_ms": now_ms,
+            "force_active": false,
+            "os": "browser-wasm",
+        }));
+        assert_eq!(status["ok"], Value::Bool(true));
     }
 }

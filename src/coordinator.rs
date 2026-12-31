@@ -8,7 +8,7 @@ use sshcast_proto::crypto::{
 };
 use sshcast_proto::e2ee::{
     derive_key_routing_tag, identities_aad, seal_hybrid_envelope, seal_symmetric_envelope,
-    sign_request_aad, sign_response_aad, zellij_status_aad,
+    sign_request_aad, sign_response_aad, validate_hybrid_kem_pubkey, zellij_status_aad,
 };
 use sshcast_proto::v1::client_stream_message::Payload as ClientPayload;
 use sshcast_proto::v1::server_stream_message::Payload as ServerPayload;
@@ -1115,6 +1115,11 @@ async fn run_single_coordinator_stream(
 
     // 1. First message on ConnectWorkstation stream MUST be AuthHandshake
     let current_grant = grant_lock.read().await.clone();
+    if validate_hybrid_kem_pubkey(&current_grant.user_enc_pubkey).is_err() {
+        anyhow::bail!(
+            "client.toml contains a pre-v0.3.0 NodeGrant without v3 E2EE user_enc_pubkey and no matching user_key.toml was found to auto-upgrade it; re-enroll this workstation with a v0.3.0+ bundle"
+        );
+    }
     let handshake = create_node_auth(current_grant.clone(), &cfg.node_signing_key, now_unix_ms())?;
     tx.send(ClientStreamMessage {
         payload: Some(ClientPayload::AuthHandshake(handshake)),

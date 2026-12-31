@@ -3179,3 +3179,92 @@ async fn test_zellij_loopback_proxy_security() {
 
     let _ = shutdown_tx.send(true);
 }
+
+#[test]
+fn test_client_config_load_auto_migrates_pre_v3_grant() {
+    use sshcast_proto::crypto::{sign_user_cert, verify_node_grant};
+    use sshcast_proto::v1::UserCert;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("client.toml");
+    let key_path = tmp.path().join("user_key.toml");
+
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x31; 48]);
+    let op_sk = IdentitySigningKey::from_v2_master_seed(&[0x32; 48]);
+    let node_sk = IdentitySigningKey::from_v2_master_seed(&[0x33; 48]);
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let mut cert = UserCert {
+        user_id: sshcast_proto::crypto::derive_user_id(&user_sk.public_key_bytes()),
+        user_pubkey: user_sk.public_key_bytes(),
+        issued_at_unix_sec: now_sec - 60,
+        expires_at_unix_sec: now_sec + 3600,
+        operator_pubkey: Vec::new(),
+        operator_signature: Vec::new(),
+    };
+    sign_user_cert(&mut cert, &op_sk);
+
+    let mut pre_v3_grant = NodeGrant {
+        user_id: sshcast_proto::crypto::derive_user_id(&user_sk.public_key_bytes()),
+        user_pubkey: user_sk.public_key_bytes(),
+        node_id: "macbook-pre-v3".to_string(),
+        role: NodeRole::Client as i32,
+        node_pubkey: node_sk.public_key_bytes(),
+        issued_at_unix_sec: now_sec - 60,
+        expires_at_unix_sec: 0,
+        user_signature: Vec::new(),
+        user_cert: Some(cert.clone()),
+        user_enc_pubkey: Vec::new(),
+    };
+    sign_node_grant(&mut pre_v3_grant, &user_sk);
+
+    let mut grant_bytes = Vec::new();
+    pre_v3_grant.encode(&mut grant_bytes).unwrap();
+    let cfg_toml = format!(
+        "servers = [\"https://c1.example.com\"]\n\
+         node_privkey_seed_b64 = \"{}\"\n\
+         grant_proto_b64 = \"{}\"\n\
+         operator_url = \"https://op.example.com\"\n\
+         ssh_key_files = [\"~/.ssh/id_custom\"]\n",
+        URL_SAFE_NO_PAD.encode(&*node_sk.seed_bytes()),
+        URL_SAFE_NO_PAD.encode(&grant_bytes),
+    );
+    std::fs::write(&cfg_path, cfg_toml).unwrap();
+
+    let key_toml = format!(
+        "user_id = \"{}\"\nuser_pubkey_token = \"{}\"\nuser_privkey_seed_b64 = \"{}\"\n",
+        pre_v3_grant.user_id,
+        format_user_pubkey_token(&user_sk.public_key_bytes()).unwrap(),
+        URL_SAFE_NO_PAD.encode(&*user_sk.seed_bytes()),
+    );
+    std::fs::write(&key_path, key_toml).unwrap();
+
+    // First load with sibling user_key.toml should auto-upgrade and persist client.toml.
+    let upgraded = ClientConfig::load(Some(&cfg_path)).unwrap();
+    assert_eq!(upgraded.grant.node_id, "macbook-pre-v3");
+    assert_eq!(upgraded.grant.user_enc_pubkey.len(), 1282);
+    assert_eq!(upgraded.operator_url.as_deref(), Some("https://op.example.com"));
+    assert_eq!(upgraded.ssh_key_files, vec!["~/.ssh/id_custom".to_string()]);
+    assert_eq!(
+        upgraded.grant.user_cert.as_ref().map(|c| c.expires_at_unix_sec),
+        Some(now_sec + 3600)
+    );
+    verify_node_grant(&upgraded.grant, now_sec).unwrap();
+    assert!(upgraded.require_e2ee_keys().is_ok());
+
+    // Remove user_key.toml and confirm persisted client.toml works standalone.
+    std::fs::remove_file(&key_path).unwrap();
+    let reloaded = ClientConfig::load(Some(&cfg_path)).unwrap();
+    assert_eq!(reloaded.grant.user_enc_pubkey, upgraded.grant.user_enc_pubkey);
+    assert_eq!(reloaded.operator_url.as_deref(), Some("https://op.example.com"));
+    assert_eq!(reloaded.ssh_key_files, vec!["~/.ssh/id_custom".to_string()]);
+    assert_eq!(
+        reloaded.grant.user_cert.as_ref().map(|c| c.expires_at_unix_sec),
+        Some(now_sec + 3600)
+    );
+    verify_node_grant(&reloaded.grant, now_sec).unwrap();
+    assert!(reloaded.require_e2ee_keys().is_ok());
+}
