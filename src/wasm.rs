@@ -1920,6 +1920,10 @@ impl WasmWorkstationEngine {
                     &payload.encode_to_vec(),
                     &nonce,
                 );
+                let keys_updated_at_unix_ms = req
+                    .get("now_unix_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let status = WorkstationStatus {
                     last_input_epoch_ms: effective_last_input,
                     keys: Vec::new(),
@@ -1927,7 +1931,7 @@ impl WasmWorkstationEngine {
                     force_active,
                     key_tags,
                     encrypted_keys: Some(encrypted_keys),
-                    keys_updated_at_unix_ms: last_input_epoch_ms,
+                    keys_updated_at_unix_ms,
                 };
                 let msg = ClientStreamMessage {
                     payload: Some(client_stream_message::Payload::Status(status)),
@@ -3917,6 +3921,7 @@ H/Ybl9Eo6FROzh2gB/axed4F0cQm1Dkk7dDZomEGRckdhFYx9N9WRT6vDrW13vwvMf/Fgb
         };
         assert!(st.os.is_empty());
         assert_eq!(st.last_input_epoch_ms, 0);
+        assert_eq!(st.keys_updated_at_unix_ms, 0);
         assert!(st.force_active);
         assert!(st.keys.is_empty());
         assert_eq!(st.key_tags.len(), 1);
